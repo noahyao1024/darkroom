@@ -68,7 +68,7 @@ export function mfluxArgs({ model, baseModel = 'z-image-turbo', prompt, width, h
   ];
 }
 
-function isMflux(pid) {
+export function isMflux(pid) {
   try {
     return /mflux/.test(execFileSync('/bin/ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }));
   } catch { return false; }

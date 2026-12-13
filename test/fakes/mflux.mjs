@@ -2,7 +2,8 @@
 // Fake mflux-generate-z-image-turbo. Prints tqdm-style progress on stderr with \r redraws,
 // exactly like the real one (design §1), then writes a PNG to --output.
 // Env: FAKE_MFLUX_STEP_MS, FAKE_MFLUX_LOAD_MS, FAKE_MFLUX_CRASH_AT=<step>, FAKE_MFLUX_LOG=<file>,
-//      FAKE_OLLAMA_URL (records what was loaded in Ollama when it started).
+//      FAKE_OLLAMA_URL (records what was loaded in Ollama when it started),
+//      FAKE_MFLUX_IGNORE_TERM=1 (keeps running after SIGTERM; only SIGKILL stops it).
 // With no arguments (e.g. picked up by `node --test`) it does nothing.
 import fs from 'node:fs';
 import { solidPng } from './png.mjs';
@@ -26,7 +27,12 @@ if (argv.length) {
   if (process.env.FAKE_MFLUX_LOG) {
     fs.appendFileSync(process.env.FAKE_MFLUX_LOG, JSON.stringify({ argv, hf_offline: process.env.HF_HUB_OFFLINE, loadedAtStart, pid: process.pid }) + '\n');
   }
-  process.on('SIGTERM', () => { process.stderr.write('\nterminated\n'); process.exit(143); });
+  process.on('SIGTERM', () => {
+    if (process.env.FAKE_MFLUX_LOG) fs.appendFileSync(process.env.FAKE_MFLUX_LOG, JSON.stringify({ event: 'sigterm', pid: process.pid }) + '\n');
+    if (process.env.FAKE_MFLUX_IGNORE_TERM === '1') return;
+    process.stderr.write('\nterminated\n');
+    process.exit(143);
+  });
 
   await sleep(loadMs);
   const bar = (i) => {
