@@ -274,7 +274,7 @@ function showLogin(data = {}) {
     <input class="field small" type="password" autocomplete="current-password" placeholder="口令" required>
     <p class="err" hidden></p>
     <button class="btn primary" type="submit" style="justify-content:center">进入</button>
-    ${onMac ? '' : h`<p class="note">传输不加密，只在信任的网络里打开。</p>`}</form>`);
+    ${onMac ? '' : h`<p class="note">${location.protocol === 'https:' ? '经 HTTPS 访问。' : '传输不加密，只在信任的网络里打开。'}</p>`}</form>`);
   $('form', wrap).onsubmit = async (e) => {
     e.preventDefault();
     const err = $('.err', wrap);
@@ -299,12 +299,13 @@ setAuthHandler((data) => showLogin(data || {}));
 let setupEl = null;
 function maybeSetup() {
   if (S.state?.auth?.password_set || setupEl) return !!setupEl;
+  const min = S.state?.auth?.public_mode ? 12 : 6;
   const wrap = document.createElement('div');
   wrap.className = 'overlay login';
   wrap.innerHTML = String(h`<form class="dialog">
     <div class="logo"><i></i></div>
     <h3>先设一个口令</h3>
-    <p>以后每次打开暗房都要输入它，这台 Mac 上也一样。至少 6 位。</p>
+    <p>以后每次打开暗房都要输入它，这台 Mac 上也一样。至少 ${min} 位。</p>
     <input class="field small" type="password" data-p1 autocomplete="new-password" placeholder="口令" required>
     <input class="field small" type="password" data-p2 autocomplete="new-password" placeholder="再输一次" required style="margin-top:8px">
     <p class="err" hidden></p>
@@ -314,7 +315,7 @@ function maybeSetup() {
     const err = $('.err', wrap);
     const p1 = $('[data-p1]', wrap).value;
     const fail = (msg) => { err.textContent = msg; err.hidden = false; };
-    if (p1.length < 6) return fail('口令至少 6 位。');
+    if (p1.length < min) return fail(`口令至少 ${min} 位。`);
     if (p1 !== $('[data-p2]', wrap).value) return fail('两次输入不一样。');
     try {
       await api('PUT', '/api/settings/password', { password: p1 });

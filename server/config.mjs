@@ -6,6 +6,21 @@ import path from 'node:path';
 const home = os.homedir();
 const env = process.env;
 
+/**
+ * DARKROOM_PUBLIC_URL turns on public mode (design §14): served by a reverse proxy on this
+ * machine at that https address. Anything else is a configuration error, not a fallback.
+ */
+export function parsePublicUrl(raw) {
+  if (!raw) return null;
+  let u;
+  try { u = new URL(String(raw)); } catch { throw new Error('DARKROOM_PUBLIC_URL is not a URL'); }
+  if (u.protocol !== 'https:') throw new Error('DARKROOM_PUBLIC_URL must start with https://');
+  if (u.username || u.password || u.search || u.hash || (u.pathname !== '/' && u.pathname !== '')) {
+    throw new Error('DARKROOM_PUBLIC_URL must be just https://<host>');
+  }
+  return { origin: u.origin, host: u.host.toLowerCase(), hostname: u.hostname.toLowerCase(), port: u.port };
+}
+
 export function loadConfig(overrides = {}) {
   const e = { ...env, ...overrides };
   const dataDir = e.DARKROOM_HOME || path.join(home, 'Library/Application Support/Darkroom');
@@ -17,6 +32,7 @@ export function loadConfig(overrides = {}) {
     lanHost: e.DARKROOM_LAN_HOST || '0.0.0.0',
     allowedHosts: String(e.DARKROOM_ALLOWED_HOSTS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
     trustProxy: e.DARKROOM_TRUST_PROXY === '1' || e.DARKROOM_TRUST_PROXY === 'true' || e.DARKROOM_TRUST_PROXY === true,
+    publicUrl: parsePublicUrl(e.DARKROOM_PUBLIC_URL),
     dataDir,
     mediaDir: e.DARKROOM_MEDIA || path.join(home, 'Pictures/Darkroom'),
     // With a redirected data dir, logs follow it so a test run never writes to ~/Library/Logs.

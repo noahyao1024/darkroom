@@ -22,6 +22,23 @@ const SECURITY_HEADERS = {
   'Content-Security-Policy': "default-src 'self'; img-src 'self' blob: data:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
 };
 const MAX_BODY = 1 << 20;
+// Public mode (design §14.2): on every response, whatever the handler wrote.
+const PUBLIC_HEADERS = { 'X-Robots-Tag': 'noindex, nofollow, noarchive', 'Cache-Control': 'private, no-store' };
+// What a remote visitor who is not signed in can reach (design §14.2 row 7).
+const LOGIN_FILES = new Set(['/', '/login.html', '/login.js', '/styles.css', '/favicon.svg']);
+const LOGIN_ROUTES = new Set(['POST /api/auth/login']);
+
+/** Make `fixed` win over any value a later writeHead() passes for the same header. */
+function pinHeaders(res, fixed) {
+  const names = new Set(Object.keys(fixed).map((k) => k.toLowerCase()));
+  for (const [k, v] of Object.entries(fixed)) res.setHeader(k, v);
+  const writeHead = res.writeHead;
+  res.writeHead = function (status, ...rest) {
+    const i = rest.findIndex((x) => x && typeof x === 'object');
+    if (i >= 0) rest[i] = Object.fromEntries(Object.entries(rest[i]).filter(([k]) => !names.has(k.toLowerCase())));
+    return writeHead.call(this, status, ...rest);
+  };
+}
 
 function send(res, status, obj, headers = {}) {
   const body = JSON.stringify(obj);
@@ -45,14 +62,13 @@ async function readJson(req) {
 }
 
 /** Write requests: JSON, X-Darkroom: 1, and no cross-site Origin (design §8). */
-function checkWrite(req, https = false) {
+function checkWrite(req, expectedOrigin) {
   if (req.method === 'GET' || req.method === 'HEAD') return null;
   const type = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
   if (type !== 'application/json') return 'content_type';
   if (req.headers['x-darkroom'] !== '1') return 'missing_header';
   const origin = req.headers.origin;
-  const scheme = https ? 'https' : 'http';
-  if (origin && origin !== `${scheme}://${req.headers.host}`) return 'cross_origin';
+  if (origin && origin !== expectedOrigin) return 'cross_origin';
   if (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site'])) return 'cross_site';
   return null;
 }
@@ -70,19 +86,45 @@ function staticFiles() {
 export function createServer(app) {
   const statics = staticFiles();
   const sseClients = new Set();
+  const pub = app.auth.publicMode;
   app.auth.onLock(() => { for (const c of sseClients) c.end(); });
+
+  /**
+   * Public mode, remote request: before a password exists everything is 403 (design §14.2 row 2);
+   * after that, without a session, only the login page and the login call answer, and every other
+   * path gets the same 401 whether it exists or not (row 7). Returns null to carry on.
+   */
+  function remoteGate(req, p) {
+    const page = (req.method === 'GET' || req.method === 'HEAD') && LOGIN_FILES.has(p);
+    if (!app.auth.passwordSet()) return page ? null : [403, { error: 'setup_required' }];
+    if (page || LOGIN_ROUTES.has(`${req.method} ${p}`) || app.auth.authenticate(req).ok) return null;
+    return [401, { error: 'login_required' }];
+  }
 
   const handler = async (req, res) => {
     const url = new URL(req.url, 'http://x');
     const p = url.pathname;
+    if (pub) pinHeaders(res, PUBLIC_HEADERS);
     try {
-      if (!app.auth.checkHost(req)) return send(res, 421, { error: 'misdirected' });
-      if (!app.auth.addressAllowed(req)) return send(res, 403, { error: 'forbidden' });
+      let remote = false;
+      if (pub) {
+        const kind = app.auth.classify(req);
+        remote = kind === 'remote';
+        const stop = !kind ? [421, { error: 'misdirected' }] : remote && remoteGate(req, p);
+        if (stop) {
+          req.resume(); // answered without reading the body: drain it so the connection stays usable
+          return send(res, ...stop);
+        }
+      } else {
+        if (!app.auth.checkHost(req)) return send(res, 421, { error: 'misdirected' });
+        if (!app.auth.addressAllowed(req)) return send(res, 403, { error: 'forbidden' });
+        if (!app.auth.isLocal(req) && !app.settings().lan_access && !app.auth.isAllowedHost(req)) return send(res, 403, { error: 'lan_disabled' });
+      }
       const local = app.auth.isLocal(req);
-      if (!local && !app.settings().lan_access && !app.auth.isAllowedHost(req)) return send(res, 403, { error: 'lan_disabled' });
 
       if ((req.method === 'GET' || req.method === 'HEAD') && statics.has(p)) {
-        const file = statics.get(p);
+        // A remote visitor who is not signed in gets the login page at "/".
+        const file = p === '/' && remote && !app.auth.authenticate(req).ok ? statics.get('/login.html') : statics.get(p);
         const type = STATIC_TYPES[path.extname(file)];
         res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': type, 'Cache-Control': 'no-cache' });
         if (req.method === 'HEAD') return res.end();
@@ -95,12 +137,14 @@ export function createServer(app) {
 
       // Another site open in a browser on this Mac must not reach the API or the pictures (design §8).
       if (req.headers['sec-fetch-site'] === 'cross-site') return send(res, 403, { error: 'cross_site' });
-      const writeProblem = checkWrite(req, app.auth.isHttps(req));
+      const origin = remote ? app.auth.publicOrigin : `${app.auth.isHttps(req) ? 'https' : 'http'}://${req.headers.host}`;
+      const writeProblem = checkWrite(req, origin);
       if (writeProblem) return send(res, 403, { error: writeProblem });
 
       const m = isApi ? matchRoute(req.method, p) : null;
       const who = app.auth.authenticate(req);
       if (!(m?.opts.public) && !who.ok) {
+        if (remote) return send(res, 401, { error: 'login_required' });
         return send(res, who.status, { error: who.code, password_set: app.auth.passwordSet(), local });
       }
 
@@ -138,7 +182,10 @@ export function createServer(app) {
       send(res, 200, result ?? { ok: true }, headers);
       for (const fn of after) setTimeout(fn, 20);
     } catch (err) {
-      if (err instanceof HttpError) return send(res, err.status, { error: err.code, message: err.message !== err.code ? err.message : undefined, ...(err.extra || {}) });
+      if (err instanceof HttpError) {
+        const headers = pub && err.extra?.retry_after ? { 'Retry-After': String(err.extra.retry_after) } : {};
+        return send(res, err.status, { error: err.code, message: err.message !== err.code ? err.message : undefined, ...(err.extra || {}) }, headers);
+      }
       log('http_error', { code: err?.code || err?.name || 'error' });
       if (!res.headersSent) send(res, 500, { error: 'internal' });
       else res.end();
@@ -172,7 +219,8 @@ export async function startServer(overrides = {}) {
   const app = createApp(cfg);
   let server = createServer(app);
 
-  const hostFor = () => (app.settings().lan_access && app.auth.passwordSet() ? cfg.lanHost : '127.0.0.1');
+  // Public mode never leaves loopback: the proxy on this machine is the only way in.
+  const hostFor = () => (!app.auth.publicMode && app.settings().lan_access && app.auth.passwordSet() ? cfg.lanHost : '127.0.0.1');
   const listen = (srv, host) => new Promise((resolve, reject) => {
     srv.once('error', reject);
     srv.listen(cfg.port, host, () => { srv.off('error', reject); resolve(); });
@@ -195,7 +243,7 @@ export async function startServer(overrides = {}) {
     log('listening', { host, port });
   };
   app.start();
-  log('listening', { host: hostFor(), port });
+  log('listening', { host: hostFor(), port, status: app.auth.publicMode ? 'public' : undefined });
 
   return {
     app,

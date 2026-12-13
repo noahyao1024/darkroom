@@ -51,7 +51,7 @@ export function createApp(cfg) {
   const ollama = new Ollama(cfg.ollamaUrl, { apiKey: cfg.llmApiKey, mode: cfg.llmApiMode });
   const provider = createProvider({ baseUrl: cfg.veniceUrl, getKey: () => secrets.veniceKey() });
   let listenPort = cfg.port;
-  const auth = createAuth({ store, secrets, port: () => listenPort, allowedHosts: cfg.allowedHosts, trustProxy: cfg.trustProxy });
+  const auth = createAuth({ store, secrets, port: () => listenPort, allowedHosts: cfg.allowedHosts, trustProxy: cfg.trustProxy, publicUrl: cfg.publicUrl });
 
   const defaults = { ...DEFAULT_SETTINGS, text_model: cfg.defaultTextModel || DEFAULT_TEXT_MODEL };
   const settings = () => {
@@ -119,7 +119,7 @@ export function createApp(cfg) {
         spent_month: store.monthSpend(monthStart()),
         budget: Number(s.budget_usd),
       },
-      auth: { password_set: auth.passwordSet(), lan_access: !!s.lan_access },
+      auth: { password_set: auth.passwordSet(), lan_access: !!s.lan_access && !auth.publicMode, public_mode: auth.publicMode },
       posts: { ...store.postCounts(), unused_assets: store.assetCounts().unused || 0 },
       now: Date.now(),
     };

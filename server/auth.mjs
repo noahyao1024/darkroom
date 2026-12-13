@@ -1,10 +1,17 @@
 // Access and safety (design §8): Host check, who counts as "this Mac", the password, sessions, lock.
+// Public mode (design §14.2) replaces the Host and LAN rules with "local" / "remote" / 421.
 import crypto from 'node:crypto';
+import net from 'node:net';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
+import { createLimiter } from './limiter.mjs';
 
 export const COOKIE = 'darkroom_session';
+export const PUBLIC_COOKIE = '__Host-darkroom_session';
+export const PUBLIC_PASSWORD_MIN = 12;
 const SESSION_MAX_AGE_S = 30 * 24 * 3600;
+const PUBLIC_MAX_AGE_S = 7 * 24 * 3600;
+const LOOPBACK_NAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
 const IDLE_MS = 30 * 60_000;
 const FAIL_LIMIT = 5;
 const FAIL_LOCK_MS = 60_000;
@@ -52,9 +59,13 @@ export function hashPassword(password) {
   return `scrypt$16384$8$1$${salt.toString('base64')}$${hash.toString('base64')}`;
 }
 
+// How many password checks reached scrypt. Tests use it to prove a locked attempt never does.
+export const stats = { verify: 0 };
+
 export function verifyPassword(password, stored) {
   const [alg, N, r, p, salt, hash] = String(stored || '').split('$');
   if (alg !== 'scrypt' || !hash) return false;
+  stats.verify += 1;
   const want = Buffer.from(hash, 'base64');
   const got = crypto.scryptSync(String(password), Buffer.from(salt, 'base64'), want.length, { N: Number(N), r: Number(r), p: Number(p) });
   return crypto.timingSafeEqual(want, got);
@@ -69,10 +80,20 @@ function parseCookies(header = '') {
   return out;
 }
 
+function parseHost(raw) {
+  const m = /^(\[[0-9a-f:.]+\]|[^:]+)(?::(\d+))?$/.exec(String(raw || '').toLowerCase());
+  return m ? { name: m[1], port: m[2] ? Number(m[2]) : null } : null;
+}
+
 /**
- * deps: { store, secrets: { get(), update(patch) }, port(): number, allowedHosts?: string[], trustProxy?: boolean }
+ * deps: { store, secrets: { get(), update(patch) }, port(): number, allowedHosts?: string[], trustProxy?: boolean,
+ *         publicUrl?: { origin, host, hostname, port } }
  */
-export function createAuth({ store, secrets, port, allowedHosts = [], trustProxy = false }) {
+export function createAuth({ store, secrets, port, allowedHosts = [], trustProxy = false, publicUrl = null }) {
+  const pub = publicUrl;
+  const cookieName = pub ? PUBLIC_COOKIE : COOKIE;
+  const maxAgeS = pub ? PUBLIC_MAX_AGE_S : SESSION_MAX_AGE_S;
+  const limiter = createLimiter();
   let hosts = localHostnames();
   const extraHosts = new Set(allowedHosts.map((h) => String(h).trim().toLowerCase()).filter(Boolean));
   const hostTimer = setInterval(() => { hosts = localHostnames(); }, 60_000);
@@ -88,6 +109,7 @@ export function createAuth({ store, secrets, port, allowedHosts = [], trustProxy
   };
   const sign = (payload) => crypto.createHmac('sha256', secret()).update(payload).digest('base64url');
   const passwordSet = () => !!store.getSetting('password_hash');
+  const remoteOk = () => store.getSetting('password_remote_ok', false) === true;
   const epoch = () => store.getSetting('auth_epoch', 0);
 
   function isAllowedHost(req) {
@@ -109,27 +131,62 @@ export function createAuth({ store, secrets, port, allowedHosts = [], trustProxy
   }
 
   const forwarded = (req) => FORWARD_HEADERS.some((h) => h in req.headers);
-  const isHttps = (req) => trustProxy && String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
-  const isLocal = (req) => isLoopback(req.socket.remoteAddress) && !forwarded(req);
+
+  /** The client address the proxy saw: the last X-Forwarded-For item (the proxy overwrites the header). */
+  function forwardedIp(req) {
+    const last = String(req.headers['x-forwarded-for'] || '').split(',').pop().trim().replace(/^\[|\]$/g, '');
+    return net.isIP(strip(last)) ? strip(last).toLowerCase() : null;
+  }
+
+  /**
+   * Public mode: every request is "local" (this machine, straight to 127.0.0.1, no forwarding headers,
+   * a loopback Host with our port) or "remote" (from the proxy on this machine: the public Host,
+   * X-Forwarded-Proto https and X-Forwarded-For). Anything else is null → 421 (design §14.2 row 1).
+   */
+  function classify(req) {
+    if (!isLoopback(req.socket.remoteAddress)) return null;
+    if (!forwarded(req)) {
+      const h = parseHost(req.headers.host);
+      return h && LOOPBACK_NAMES.has(h.name) && h.port === port() ? 'local' : null;
+    }
+    const host = String(req.headers.host || '').toLowerCase();
+    const hostOk = host === pub.host || (!pub.port && host === `${pub.hostname}:443`);
+    const proto = String(req.headers['x-forwarded-proto'] || '').trim().toLowerCase();
+    return hostOk && proto === 'https' && forwardedIp(req) ? 'remote' : null;
+  }
+  const kinds = new WeakMap();
+  const kindOf = (req) => {
+    if (!kinds.has(req)) kinds.set(req, classify(req));
+    return kinds.get(req);
+  };
+
+  const isRemote = (req) => !!pub && kindOf(req) === 'remote';
+  const isHttps = (req) => (pub ? isRemote(req) : trustProxy && String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https');
+  const isLocal = (req) => (pub ? kindOf(req) === 'local' : isLoopback(req.socket.remoteAddress) && !forwarded(req));
   const addressAllowed = (req) => isPrivate(req.socket.remoteAddress) || (trustProxy && isAllowedHost(req));
+  const clientIp = (req) => (isRemote(req) ? forwardedIp(req) : strip(req.socket.remoteAddress));
 
   function session(req) {
-    const v = parseCookies(req.headers.cookie)[COOKIE];
+    const v = parseCookies(req.headers.cookie)[cookieName];
     if (!v) return null;
     const [iat, nonce, sig] = v.split('.');
     if (!iat || !nonce || !sig) return null;
     const want = sign(`${iat}.${nonce}`);
     if (want.length !== sig.length || !crypto.timingSafeEqual(Buffer.from(want), Buffer.from(sig))) return null;
     const t = Number(iat);
-    if (!(t >= epoch()) || Date.now() - t > SESSION_MAX_AGE_S * 1000) return null;
+    if (!(t >= epoch()) || Date.now() - t > maxAgeS * 1000) return null;
+    // A password too short for the internet keeps remote visitors out, sessions included.
+    if (isRemote(req) && !remoteOk()) return null;
     return { iat: t };
   }
 
   function issueCookie(req) {
     const iat = String(Math.max(Date.now(), epoch()));
     const nonce = crypto.randomBytes(12).toString('base64url');
+    const value = `${iat}.${nonce}.${sign(`${iat}.${nonce}`)}`;
+    if (pub) return `${PUBLIC_COOKIE}=${value}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=${PUBLIC_MAX_AGE_S}`;
     const secure = isHttps(req) ? '; Secure' : '';
-    return `${COOKIE}=${iat}.${nonce}.${sign(`${iat}.${nonce}`)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MAX_AGE_S}${secure}`;
+    return `${COOKIE}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MAX_AGE_S}${secure}`;
   }
 
   /**
@@ -138,7 +195,10 @@ export function createAuth({ store, secrets, port, allowedHosts = [], trustProxy
    */
   function authenticate(req) {
     const local = isLocal(req);
-    if (!passwordSet()) return local ? { ok: true, local } : { ok: false, local, status: 401, code: 'login_required' };
+    if (!passwordSet()) {
+      if (local) return { ok: true, local };
+      return isRemote(req) ? { ok: false, local, status: 403, code: 'setup_required' } : { ok: false, local, status: 401, code: 'login_required' };
+    }
     if (session(req)) return { ok: true, local };
     return { ok: false, local, status: 401, code: local ? 'locked' : 'login_required' };
   }
@@ -151,7 +211,42 @@ export function createAuth({ store, secrets, port, allowedHosts = [], trustProxy
     return true;
   }
 
+  const tooMany = (b) => ({ ok: false, status: 429, code: 'too_many_attempts', retry_after: b.retry_after });
+
+  /** Public mode login: the limiter runs first, so a blocked attempt never reaches scrypt. */
+  function loginPublic(req, password) {
+    const remote = isRemote(req);
+    const ip = clientIp(req);
+    const b = limiter.blocked(ip, { remote });
+    if (b) return tooMany(b);
+    if (!passwordSet()) return { ok: false, status: 400, code: 'no_password' };
+    if (!verifyPassword(password, store.getSetting('password_hash'))) {
+      const locked = limiter.fail(ip, { remote });
+      return locked ? tooMany(locked) : { ok: false, status: 401, code: 'wrong_password' };
+    }
+    limiter.succeed(ip);
+    if (remote && !remoteOk()) return { ok: false, status: 403, code: 'password_too_short' };
+    lastActivity = Date.now();
+    return { ok: true, cookie: issueCookie(req) };
+  }
+
+  /** Public mode: the current password again before changing the password or the key (design §14.2 row 6). */
+  function confirmPassword(req, password) {
+    if (typeof password !== 'string' || !password) return { ok: false, status: 403, code: 'current_password_required' };
+    const remote = isRemote(req);
+    const ip = clientIp(req);
+    const b = limiter.blocked(ip, { remote });
+    if (b) return tooMany(b);
+    if (!verifyPassword(password, store.getSetting('password_hash'))) {
+      const locked = limiter.fail(ip, { remote });
+      return locked ? tooMany(locked) : { ok: false, status: 403, code: 'wrong_password' };
+    }
+    limiter.succeed(ip);
+    return { ok: true };
+  }
+
   function login(req, password) {
+    if (pub) return loginPublic(req, password);
     const ip = strip(req.socket.remoteAddress);
     const f = failures.get(ip);
     if (f?.until && f.until > Date.now()) return { ok: false, status: 429, code: 'too_many_attempts', retry_after: Math.ceil((f.until - Date.now()) / 1000) };
@@ -168,6 +263,7 @@ export function createAuth({ store, secrets, port, allowedHosts = [], trustProxy
 
   function setPassword(password) {
     store.setSetting('password_hash', hashPassword(password));
+    store.setSetting('password_remote_ok', password.length >= PUBLIC_PASSWORD_MIN);
     store.setSetting('auth_epoch', Date.now()); // signs everyone out
     for (const fn of onLockListeners) fn();
   }
@@ -180,7 +276,10 @@ export function createAuth({ store, secrets, port, allowedHosts = [], trustProxy
 
   return {
     checkHost, isAllowedHost, isHttps, isLocal, addressAllowed, authenticate, login, lock, setPassword, issueCookie,
-    passwordSet,
+    passwordSet, confirmPassword, clientIp, isRemote, limiter,
+    classify: kindOf,
+    publicMode: !!pub,
+    publicOrigin: pub?.origin || null,
     touch: () => { lastActivity = Date.now(); },
     onLock: (fn) => onLockListeners.add(fn),
     refreshHosts: () => { hosts = localHostnames(); },
