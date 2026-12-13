@@ -11,6 +11,7 @@ import { serveFile, thumbPath } from './media.mjs';
 import { HttpError } from './util.mjs';
 import { log } from './log.mjs';
 import { localHostnames } from './auth.mjs';
+import { windowOpen, claimOpen } from './setup.mjs';
 
 const WEB_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
 const STATIC_TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -27,6 +28,9 @@ const PUBLIC_HEADERS = { 'X-Robots-Tag': 'noindex, nofollow, noarchive', 'Cache-
 // What a remote visitor who is not signed in can reach (design §14.2 row 7).
 const LOGIN_FILES = new Set(['/', '/login.html', '/login.js', '/styles.css', '/favicon.svg']);
 const LOGIN_ROUTES = new Set(['POST /api/auth/login']);
+// The first-run exception (design §14.4): open before a password exists (they check the window
+// themselves), and after that only while a confirmed request waits to be claimed. No data either way.
+const SETUP_ROUTES = new Set(['POST /api/setup/request', 'POST /api/setup/status']);
 
 /** Make `fixed` win over any value a later writeHead() passes for the same header. */
 function pinHeaders(res, fixed) {
@@ -95,9 +99,11 @@ export function createServer(app) {
    * path gets the same 401 whether it exists or not (row 7). Returns null to carry on.
    */
   function remoteGate(req, p) {
-    const page = (req.method === 'GET' || req.method === 'HEAD') && LOGIN_FILES.has(p);
-    if (!app.auth.passwordSet()) return page ? null : [403, { error: 'setup_required' }];
-    if (page || LOGIN_ROUTES.has(`${req.method} ${p}`) || app.auth.authenticate(req).ok) return null;
+    const route = `${req.method} ${p}`;
+    if ((req.method === 'GET' || req.method === 'HEAD') && LOGIN_FILES.has(p)) return null;
+    if (!app.auth.passwordSet()) return SETUP_ROUTES.has(route) ? null : [403, { error: 'setup_required', setup_open: windowOpen(app.store) }];
+    if (LOGIN_ROUTES.has(route) || app.auth.authenticate(req).ok) return null;
+    if (SETUP_ROUTES.has(route) && claimOpen(app.store)) return null;
     return [401, { error: 'login_required' }];
   }
 
