@@ -1,9 +1,14 @@
-// Fake Ollama: /api/ps, /api/tags, /api/generate (keep_alive 0 unloads), streaming /api/chat.
+// Fake Ollama: /api/ps, /api/tags, /api/generate (keep_alive 0 unloads), streaming /api/chat,
+// and its OpenAI-compatible /v1/models and /v1/chat/completions (what the worker forwards to).
 // Import-safe: does nothing unless startFakeOllama() is called.
 import http from 'node:http';
 
 export async function startFakeOllama({ reply = '雨是从傍晚开始下的。', chunk = 2, delayMs = 5, loadMs = 0 } = {}) {
-  const state = { loaded: new Set(), calls: [], chats: [], unloadRequests: [], reply, delayMs, holdUnload: false };
+  const state = {
+    loaded: new Set(), calls: [], chats: [], unloadRequests: [], reply, delayMs, holdUnload: false,
+    // /v1: v1Status answers every chat with that error status; onV1(json) runs as each chat arrives.
+    v1Models: ['rocinante-x:12b', 'other:7b'], v1: [], v1Aborted: 0, v1Status: 0, onV1: null,
+  };
   const server = http.createServer(async (req, res) => {
     let body = '';
     for await (const c of req) body += c;
@@ -31,6 +36,32 @@ export async function startFakeOllama({ reply = '雨是从傍晚开始下的。'
         await new Promise((r) => setTimeout(r, state.delayMs));
       }
       if (!closed) res.end(JSON.stringify({ model: json.model, message: { role: 'assistant', content: '' }, done: true }) + '\n');
+    } else if (req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ object: 'list', data: state.v1Models.map((id) => ({ id, object: 'model', created: 0, owned_by: 'library' })) }));
+    } else if (req.url === '/v1/chat/completions') {
+      state.v1.push({ at: Date.now(), headers: { ...req.headers }, body: json });
+      state.onV1?.(json);
+      if (state.v1Status) {
+        res.writeHead(state.v1Status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: `model "${json.model}" not found, try pulling it first`, type: 'api_error' } }));
+        return;
+      }
+      const text = typeof state.reply === 'function' ? state.reply(json) : state.reply;
+      if (!json.stream) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ object: 'chat.completion', model: json.model, choices: [{ index: 0, message: { role: 'assistant', content: text } }] }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      let closed = false;
+      res.on('close', () => { if (!res.writableFinished) { closed = true; state.v1Aborted += 1; } });
+      const chars = [...text];
+      for (let i = 0; i < chars.length && !closed; i += chunk) {
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: chars.slice(i, i + chunk).join('') } }] })}\n\n`);
+        await new Promise((r) => setTimeout(r, state.delayMs));
+      }
+      if (!closed) res.end('data: [DONE]\n\n');
     } else {
       res.statusCode = 404;
       res.end('{"error":"not found"}');
