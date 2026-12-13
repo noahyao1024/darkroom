@@ -70,6 +70,11 @@ All paths, endpoints, and models can be configured with environment variables:
 | `DARKROOM_IMAGE_API_KEY` | `LLM_API_KEY` | `Bearer` token for `DARKROOM_IMAGE_API_URL` |
 | `DARKROOM_IMAGE_MODEL` | `z-image-turbo` | Picture model id on that gateway |
 | `DARKROOM_ENV_FILE` | *(unset)* | For `scripts/install.sh`: a `0600` settings file run as `node --env-file=<path>` |
+| `DARKROOM_AUTH` | *(unset)* | `cloudflare-access`: sign in through **Cloudflare Access** instead of the password (public mode only, see below) |
+| `DARKROOM_CF_ACCESS_TEAM_DOMAIN` | *(required with it)* | `https://<team>.cloudflareaccess.com` |
+| `DARKROOM_CF_ACCESS_AUD` | *(required with it)* | The Access application's AUD tag |
+| `DARKROOM_OWNER_EMAILS` | *(required with it)* | Comma-separated addresses allowed in (case-insensitive) |
+| `DARKROOM_CF_ACCESS_SERVICE_TOKEN_IDS` | *(empty)* | Comma-separated service-token client IDs (`common_name`) allowed in, for automated checks |
 
 > **Security note on reverse proxies:** Even when `DARKROOM_ALLOWED_HOSTS` and `DARKROOM_TRUST_PROXY=1` are enabled, forwarded requests are never treated as local loopback — password changes, Venice API key changes, and LAN binding toggles remain restricted to direct localhost access on the host machine.
 
@@ -121,11 +126,31 @@ Steps (example names: `darkroom.example.com`, `model-mac`):
 
 4. First password, set by the owner without it passing through anyone else: run `node --env-file=<path> scripts/setup.mjs open`; the owner opens the site, sets a password and gets a 6-digit pairing code (not a credential) to hand to whoever runs the server, who runs `scripts/setup.mjs confirm <code>`; the owner's page then signs in by itself. `setup.mjs status` lists pending requests, `close` ends the window.
 
+### Cloudflare Access sign-in (optional)
+
+With `DARKROOM_AUTH=cloudflare-access`, Cloudflare Access signs people in (for example Google only, for the owner's address) and Darkroom checks Access's token on every request; the password goes away. Full specification: [design §14.8](docs/design.md#148-cloudflare-access-登录模式).
+
+- **Every request** needs a valid `Cf-Access-Jwt-Assertion` header, requests from the server itself included; the `CF_Authorization` cookie is not accepted. Only `RS256`; the key is looked up by `kid` in the team's JWKS (cached; an unknown `kid` refetches it at most once a minute, 5 s timeout; unreachable with nothing cached → `503`). `iss` must be the team domain, `aud` must contain the AUD, `exp`/`nbf`/`iat` allow 60 s of clock skew, `type` must be `app`, and the `email` must be on `DARKROOM_OWNER_EMAILS` (or a service token's `common_name` on the allow list). Anything else is one identical `403`; the log records a reason code, never the token.
+- **Gone:** password login, `/api/auth/login`, first-run pairing (the endpoints and `scripts/setup.mjs`), `PUT /api/settings/password` and the idle lock all answer `404` and are hidden in the UI. 「锁定」 becomes 「退出」, which goes to `/cdn-cgi/access/logout`.
+- **Changing the Venice key** needs a token issued in the last 10 minutes (`403 reauth_required` otherwise; the settings page explains and offers 「重新用 Google 验证」), and a service token can never change it. Someone holding only a stolen Access cookie cannot swap the key.
+- Everything else in public mode stays as it is.
+
+In Cloudflare Zero Trust, add a self-hosted application for `darkroom.example.com` with Google as the only login method and an Allow policy for the owner's address (plus a Service Auth policy and a service token if you want automated checks). Then add to the settings file and restart:
+
+```sh
+DARKROOM_AUTH=cloudflare-access
+DARKROOM_CF_ACCESS_TEAM_DOMAIN=https://<team>.cloudflareaccess.com
+DARKROOM_CF_ACCESS_AUD=<application-aud-tag>
+DARKROOM_OWNER_EMAILS=owner@example.com
+```
+
+Darkroom refuses to start if any of these is missing. Remove them and restart to go back to the password.
+
 To roll back to a single Mac: `scripts/uninstall.sh` on the server, `scripts/uninstall-worker.sh` on the model machine, point the gateway back at Ollama, and run `scripts/install.sh` there.
 
 ## Testing & Local Fakes
 
-The test suite runs offline against in-process fake Ollama, `mflux`, OpenAI `/v1` (including a gateway that streams pictures), and Venice servers without touching real user data. Public-mode tests send real HTTP requests shaped like a reverse proxy's:
+The test suite runs offline against in-process fake Ollama, `mflux`, OpenAI `/v1` (including a gateway that streams pictures), and Venice servers without touching real user data. Public-mode tests send real HTTP requests shaped like a reverse proxy's; Cloudflare Access tests sign tokens with RSA keys made on the spot and serve them from a fake JWKS endpoint:
 
 ```sh
 node --test
@@ -145,6 +170,7 @@ server/server.mjs      HTTP server, security headers, static assets, /media, SSE
 server/api.mjs         JSON routes under /api
 server/app.mjs         App wiring, queues, model polling, live status snapshot
 server/auth.mjs        Host allowlist, public-mode request classes, scrypt password, HMAC sessions, idle lock
+server/access.mjs      Cloudflare Access mode: JWT checks against the team's JWKS (cached, rate-limited refetch)
 server/limiter.mjs     Per-address lockout and site-wide freeze for password attempts (public mode)
 server/setup.mjs       First-run setup over the internet with a pairing code
 server/remote.mjs      Remote model mode: gateway error codes, SSE reader

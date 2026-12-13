@@ -68,6 +68,11 @@ scripts/uninstall.sh    # 移除常驻服务（保留数据库、成品与日志
 | `DARKROOM_IMAGE_API_KEY` | 同 `LLM_API_KEY` | 访问出图网关的 `Bearer` Token |
 | `DARKROOM_IMAGE_MODEL` | `z-image-turbo` | 网关上的图片模型 id |
 | `DARKROOM_ENV_FILE` | *(未设置)* | 给 `scripts/install.sh` 用：一个 `0600` 的配置文件，以 `node --env-file=<path>` 启动 |
+| `DARKROOM_AUTH` | *(未设置)* | `cloudflare-access`：改用 **Cloudflare Access** 登录，停用口令（只能和公网模式一起用，见下） |
+| `DARKROOM_CF_ACCESS_TEAM_DOMAIN` | *(配合上一项必填)* | `https://<team>.cloudflareaccess.com` |
+| `DARKROOM_CF_ACCESS_AUD` | *(配合上一项必填)* | Access 应用的 AUD 标签 |
+| `DARKROOM_OWNER_EMAILS` | *(配合上一项必填)* | 能进来的邮箱，逗号分隔，不分大小写 |
+| `DARKROOM_CF_ACCESS_SERVICE_TOKEN_IDS` | *(空)* | 允许的 service token Client ID（`common_name`），逗号分隔，给自动化验收用 |
 
 ## 公网部署（公网模式、远程模型、worker）
 
@@ -96,6 +101,26 @@ scripts/uninstall.sh    # 移除常驻服务（保留数据库、成品与日志
    然后 `DARKROOM_ENV_FILE=<path> scripts/install.sh`。
 3. 反向代理：例如 Caddy，写法见[英文 README](README.md#public-deployment-public-mode-remote-models-worker)；用访客地址覆盖 `X-Forwarded-For`，设 `X-Forwarded-Proto https`，删 `Server` 和 `Via`。
 4. 第一次设口令，口令不经过任何人：运行 `node --env-file=<path> scripts/setup.mjs open`；主人打开网址设口令，页面给出一个 6 位配对码（不是凭据），交给管理服务器的人运行 `scripts/setup.mjs confirm <配对码>`，主人的页面随即自动进入。`setup.mjs status` 列出待确认的请求，`close` 关闭窗口。
+
+### Cloudflare Access 登录（可选）
+
+设了 `DARKROOM_AUTH=cloudflare-access`，登录交给 Cloudflare Access（例如只开 Google、只放行主人的邮箱），暗房在源站逐个请求校验 Access 的 token，口令体系整个停用。完整规格见[设计 §14.8](docs/design.md#148-cloudflare-access-登录模式)。
+
+- **每个请求**都要带有效的 `Cf-Access-Jwt-Assertion` 头，服务器本机的请求也一样；不认 `CF_Authorization` cookie。只接受 `RS256`，按 `kid` 在团队 JWKS 里找公钥（有缓存；不认识的 `kid` 每分钟最多重新拉一次，超时 5 秒；拉不到又没有缓存返回 `503`）。`iss` 等于团队域名，`aud` 包含 AUD，`exp`/`nbf`/`iat` 允许 60 秒偏差，`type` 是 `app`，`email` 在 `DARKROOM_OWNER_EMAILS` 里（或 service token 的 `common_name` 在白名单里）。不通过一律同一个 `403`，日志只记原因码，不记 token。
+- **停用**：口令登录、`/api/auth/login`、首次设置配对（接口和 `scripts/setup.mjs`）、`PUT /api/settings/password` 和闲置锁定，接口返回 `404`，界面上隐藏。「锁定」换成「退出」，指向 `/cdn-cgi/access/logout`。
+- **改 Venice key** 要求 token 在 10 分钟内签发，否则 `403 reauth_required`，设置页会说明原因并给「重新用 Google 验证」按钮；service token 永远不能改 key。只偷到 Access cookie 的人换不掉 key。
+- 公网模式的其他底线照旧。
+
+在 Cloudflare Zero Trust 里给 `darkroom.example.com` 建一个 self-hosted 应用，登录方式只开 Google，Allow 策略只放行主人的邮箱（要自动化验收再加 Service Auth 策略和一个 service token）。然后在配置文件里加上下面几行，重启：
+
+```sh
+DARKROOM_AUTH=cloudflare-access
+DARKROOM_CF_ACCESS_TEAM_DOMAIN=https://<team>.cloudflareaccess.com
+DARKROOM_CF_ACCESS_AUD=<应用的 AUD 标签>
+DARKROOM_OWNER_EMAILS=owner@example.com
+```
+
+缺任何一项都拒绝启动。去掉这几行再重启，就回到口令模式。
 
 回滚到单机：服务器上 `scripts/uninstall.sh`，模型机上 `scripts/uninstall-worker.sh`，把网关改回指向 Ollama，再在模型机上 `scripts/install.sh`。
 
