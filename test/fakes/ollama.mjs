@@ -1,0 +1,45 @@
+// Fake Ollama: /api/ps, /api/tags, /api/generate (keep_alive 0 unloads), streaming /api/chat.
+// Import-safe: does nothing unless startFakeOllama() is called.
+import http from 'node:http';
+
+export async function startFakeOllama({ reply = '雨是从傍晚开始下的。', chunk = 2, delayMs = 5, loadMs = 0 } = {}) {
+  const state = { loaded: new Set(), calls: [], chats: [], unloadRequests: [], reply, delayMs, holdUnload: false };
+  const server = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const c of req) body += c;
+    const json = body ? JSON.parse(body) : {};
+    state.calls.push(`${req.method} ${req.url}`);
+    if (req.url === '/api/ps') {
+      res.end(JSON.stringify({ models: [...state.loaded].map((name) => ({ name, model: name })) }));
+    } else if (req.url === '/api/tags') {
+      res.end(JSON.stringify({ models: [{ name: 'rocinante-x:12b' }, { name: 'other:7b' }] }));
+    } else if (req.url === '/api/generate' && json.keep_alive === 0) {
+      state.unloadRequests.push(json.model);
+      if (!state.holdUnload) state.loaded.delete(json.model);
+      res.end(JSON.stringify({ model: json.model, done: true, done_reason: 'unload' }));
+    } else if (req.url === '/api/chat') {
+      state.chats.push(json);
+      if (!state.loaded.has(json.model) && loadMs) await new Promise((r) => setTimeout(r, loadMs));
+      state.loaded.add(json.model);
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+      const text = typeof state.reply === 'function' ? state.reply(json) : state.reply;
+      const chars = [...text];
+      let closed = false;
+      res.on('close', () => { closed = true; });
+      for (let i = 0; i < chars.length && !closed; i += chunk) {
+        res.write(JSON.stringify({ model: json.model, message: { role: 'assistant', content: chars.slice(i, i + chunk).join('') }, done: false }) + '\n');
+        await new Promise((r) => setTimeout(r, state.delayMs));
+      }
+      if (!closed) res.end(JSON.stringify({ model: json.model, message: { role: 'assistant', content: '' }, done: true }) + '\n');
+    } else {
+      res.statusCode = 404;
+      res.end('{"error":"not found"}');
+    }
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  return {
+    state,
+    url: `http://127.0.0.1:${server.address().port}`,
+    close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }),
+  };
+}

@@ -1,0 +1,155 @@
+// Small helpers shared by every view: escaping templates, API calls, formatting, icons.
+
+class Raw { constructor(s) { this.s = s; } toString() { return this.s; } }
+export const raw = (s) => new Raw(String(s ?? ''));
+export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+/** Tagged template: interpolations are escaped unless wrapped in raw(); arrays are joined. */
+export function h(strings, ...vals) {
+  let out = strings[0];
+  vals.forEach((v, i) => {
+    const one = (x) => (x instanceof Raw ? x.s : x === false || x === null || x === undefined ? '' : esc(x));
+    out += (Array.isArray(v) ? v.map(one).join('') : one(v)) + strings[i + 1];
+  });
+  return new Raw(out);
+}
+
+export const $ = (sel, root = document) => root.querySelector(sel);
+export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+export function render(el, tpl) { el.innerHTML = String(tpl); return el; }
+
+export class ApiError extends Error {
+  constructor(status, data) {
+    super(data?.message || data?.error || `HTTP ${status}`);
+    this.status = status;
+    this.code = data?.error;
+    this.data = data || {};
+  }
+}
+
+let onAuthNeeded = () => {};
+export const setAuthHandler = (fn) => { onAuthNeeded = fn; };
+
+export async function api(method, path, body) {
+  const opts = { method, headers: {}, credentials: 'same-origin' };
+  if (method !== 'GET') {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.headers['X-Darkroom'] = '1';
+    opts.body = JSON.stringify(body ?? {});
+  }
+  let res;
+  try { res = await fetch(path, opts); } catch { throw new ApiError(0, { error: 'offline', message: '连不上暗房服务。' }); }
+  let data = null;
+  try { data = await res.json(); } catch { /* empty */ }
+  if (res.status === 401 && path !== '/api/auth/login') onAuthNeeded(data);
+  if (!res.ok) throw new ApiError(res.status, data);
+  return data;
+}
+
+// ── formatting ───────────────────────────────────────────────────────────
+const pad = (n) => String(n).padStart(2, '0');
+/** 88000 → "1:28" */
+export function clock(ms) {
+  const s = Math.max(0, Math.round((ms || 0) / 1000));
+  const hh = Math.floor(s / 3600);
+  return hh ? `${hh}:${pad(Math.floor((s % 3600) / 60))}:${pad(s % 60)}` : `${Math.floor(s / 60)}:${pad(s % 60)}`;
+}
+/** 88000 → "1 分 28 秒" */
+export function spoken(ms) {
+  const s = Math.max(0, Math.round((ms || 0) / 1000));
+  if (s < 60) return `${s} 秒`;
+  const m = Math.floor(s / 60);
+  return s % 60 ? `${m} 分 ${s % 60} 秒` : `${m} 分钟`;
+}
+/** 380000 → "约 6 分钟" style rounding for estimates */
+export function about(ms) {
+  const s = Math.max(0, Math.round((ms || 0) / 1000));
+  if (s < 90) return `${Math.max(5, Math.round(s / 5) * 5)} 秒`;
+  return `${Math.round(s / 60)} 分钟`;
+}
+export const money = (v) => (v === null || v === undefined || Number.isNaN(Number(v)) ? '—' : `$${Number(v).toFixed(2)}`);
+const WEEK = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+export function relDay(t) {
+  if (!t) return '';
+  const d = new Date(t);
+  const now = new Date();
+  const day0 = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (Date.now() - t < 5 * 60_000) return '刚刚';
+  if (t >= day0) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (t >= day0 - 86400_000) return '昨天';
+  if (t >= day0 - 6 * 86400_000) return WEEK[d.getDay()];
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
+export function when(t) {
+  const d = new Date(t);
+  const now = new Date();
+  const day0 = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (t >= day0) return `今天 ${hm}`;
+  if (t >= day0 - 86400_000) return `昨天 ${hm}`;
+  return `${d.getFullYear() === now.getFullYear() ? '' : d.getFullYear() + '年'}${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+}
+export const secs = (d) => String(d || '').replace(/s$/, '');
+
+// ── job error texts (design §3.4, §4) ───────────────────────────────────
+export function jobError(job) {
+  const c = job.error_code;
+  const T = {
+    image_crashed: '出图中断了，可能是内存不够（别的程序在用文字模型）。',
+    mflux_missing: '找不到出图程序（mflux）。',
+    ollama_down: 'Ollama 没有在运行。',
+    ollama_error: '文字模型出错了。',
+    model_missing: 'Ollama 里没有这个文字模型，去设置里换一个。',
+    message_gone: '这条消息已经删除了。',
+    content_rejected: job.refunded ? '模型提供方拒绝了这段内容，费用已退回。可以换一个模型再试。' : '模型提供方拒绝了这段内容。可以换一个模型再试。',
+    insufficient_balance: 'Venice 余额不足。',
+    key_invalid: 'Venice 不接受这个 API key。',
+    no_key: '还没有填 Venice 的 API key。',
+    timeout: '等了很久还没有结果。',
+    expired: 'Venice 上的结果已经过期或被删除。',
+    overloaded: '这个模型现在太忙了，稍后再试。',
+    network: '连不上 Venice。',
+    upstream: 'Venice 出错了。',
+    bad_request: 'Venice 不接受这次请求。',
+    submit_unknown: '提交途中服务重启了，不确定 Venice 有没有收到。',
+    frame_missing: '首帧图片已经删除了。',
+    model_unavailable: '这个模型现在不可用。',
+    guard: job.progress?.guard || '这里不生成任何包含未成年人的图片或视频。',
+    post_gone: '这条帖子已经删除了。',
+    empty_draft: '文案写手什么也没写出来，再试一次。',
+  };
+  return T[c] || '出错了。';
+}
+
+// ── icons (from the mock) ────────────────────────────────────────────────
+export const ICON = {
+  write: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/></svg>',
+  image: '<svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><circle cx="9" cy="10" r="1.6"/><path d="M4 17l5-4.5 4 3.5 3-2.5 4 3.5"/></svg>',
+  video: '<svg viewBox="0 0 24 24"><rect x="3.5" y="5.5" width="17" height="13" rx="3"/><path d="M10.5 9.5v5l4-2.5-4-2.5z"/></svg>',
+  library: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1.8"/><rect x="13" y="4" width="7" height="7" rx="1.8"/><rect x="4" y="13" width="7" height="7" rx="1.8"/><rect x="13" y="13" width="7" height="7" rx="1.8"/></svg>',
+  eye: '<svg viewBox="0 0 24 24"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg>',
+  settings: '<svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>',
+  lock: '<svg viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9.5" rx="2.5"/><path d="M8.5 10.5V8a3.5 3.5 0 017 0v2.5"/></svg>',
+  publish: '<svg viewBox="0 0 24 24"><path d="M21 3L10 14"/><path d="M21 3l-7 18-4-7-7-4 18-7z"/></svg>',
+  up: '<svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>',
+  stop: '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>',
+  play: '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>',
+  move: '<svg viewBox="0 0 24 24"><path d="M9 7v10l8-5-8-5z"/></svg>',
+  back: '<svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>',
+  down: '<svg viewBox="0 0 24 24" style="width:14px;height:14px"><path d="M6 9l6 6 6-6"/></svg>',
+};
+
+export const ring = (frac, cloud, spin) => {
+  const off = 138.2 * (1 - Math.max(0.03, Math.min(1, frac || 0)));
+  return `<svg class="ring${cloud ? ' cloud' : ''}${spin ? ' spin' : ''}" viewBox="0 0 50 50"><circle class="bg" cx="25" cy="25" r="22"/><circle class="fg" cx="25" cy="25" r="22" style="stroke-dashoffset:${off}"/></svg>`;
+};
+
+export function debounce(fn, ms) {
+  let t;
+  return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
+}
+
+export function autoGrow(ta, max = 240) {
+  ta.style.height = 'auto';
+  ta.style.height = `${Math.min(max, ta.scrollHeight)}px`;
+}

@@ -1,0 +1,423 @@
+# 暗房（Darkroom）设计规格
+
+一个面向 Apple Silicon Mac 的本地优先创作工作台：用本机或 OpenAI 兼容网关上的文字模型写作、用本机的 `mflux`（Z-Image-Turbo）出图、调用 Venice API 把图片做成视频，并在「发布」区整理排期与导出素材。视觉目标在 `mock/index.html`（截图在 `mock/shots/`），本文是行为和实现的依据。两者冲突时以本文为准。
+
+## 1. 基准环境与实测
+
+在 16 GB 统一内存的 Apple M4 Mac mini 上的参考配置与实测数据：
+
+| | 文字 | 图片 |
+|---|---|---|
+| 模型 | `rocinante-x:12b`（Ollama，`127.0.0.1:11434`，或任意 OpenAI `/v1` 兼容端点） | `avlp12/CyberRealistic-Z-Image-Turbo-v4-mflux-4bit` |
+| 入口 | Ollama HTTP API / OpenAI `/v1` API | `mflux-generate-z-image-turbo`（mflux 0.24+） |
+| 内存 | 加载后约 10 GB，上下文 32768 | 峰值约 4.3 GB |
+
+Apple M4（16 GB）实测（中性提示词）：
+
+| 项目 | 结果 |
+|---|---|
+| 文字冷启动 | 6.4 秒加载，之后约 14 token/秒；空闲 5 分钟自动卸载（Ollama 服务端设置） |
+| 出图 512×768，9 步 | 加载 12 秒，6.3 秒/步，全程 74 秒 |
+| 出图 832×1216，9 步 | 约 3 分钟（实测 2:55–3:02） |
+| 出图进度输出 | stderr 上的 tqdm，用 `\r` 刷新：`44%|████▍     | 4/9 [00:26<00:32,  6.45s/it]`；结束时 `INFO: Image saved successfully at: <路径>` |
+| 断网出图 | 设 `HF_HUB_OFFLINE=1` 可以正常出图 |
+| Venice 模型目录和报价 | `GET /models?type=video` 和 `POST /video/quote` 不带 key 也返回 200 |
+
+两条约束决定了整个设计：
+
+1. **16 GB 装不下两个模型。** 文字和图片不能同时跑，切换要先卸载另一个。
+2. **都很慢。** 一张图 1–3 分钟，一段视频 1–5 分钟。
+
+## 2. 原则
+
+1. **颜色只表达一件事：在哪里跑。** 绿点是本机（不联网、不花钱），琥珀点是云端（内容离开这台 Mac、按次计费）。每个生成按钮、每个任务都带这个点。界面里没有别的强调色，主按钮是白底。
+2. **一切皆任务。** 点了生成就可以走开，关掉页面、换设备都不影响；结果进图库。
+3. **本机一次只做一件事，并且让人看得见。** 顶部的状态胶囊永远说明本机在干什么、还要多久；被挡住的操作要说明在等什么，并给出取消的办法。
+4. **一条链。** 文字 →「画成图」→ 图片 →「让它动起来」→ 视频。每一步都能单独用；每个结果记得自己从哪来。
+5. **花钱之前先看到价格。** 视频按钮上写着这一次的报价，旁边是本月累计和预算。
+6. **两条红线写进程序，不靠自觉。** 见第 6 节。
+
+## 3. 页面
+
+四个区加设置：写作、图片、视频、图库。桌面（≥ 760 px）左侧是 76 px 的导航栏，右侧 312 px 是任务面板；手机是底部四个标签，任务面板收进状态胶囊点开的底部抽屉。只做简体中文、只做深色。浏览器标签标题是「暗房」，图标是一个红点。
+
+### 3.1 状态胶囊和任务面板
+
+所有页面右上角都有状态胶囊，文案按优先级取第一条成立的：
+
+| 状态 | 文案 | 点 |
+|---|---|---|
+| 正在出图 | `出图 4/9 · 剩 1:28` | 绿 |
+| 正在切换模型 | `正在加载图片模型…` / `正在加载文字模型…` | 绿 |
+| 正在写字 | `回复中` | 绿 |
+| 有视频在生成 | `视频生成中 · 0:53` | 琥珀 |
+| 文字模型在内存里 | `文字模型已加载` | 绿 |
+| 其余 | `空闲` | 灰 |
+
+任务面板三块：
+
+- **本机**：一张卡，同上但写全（分辨率、已用和剩余时间、进度条）。
+- **云端**：Venice 是否已配置、本月已用 / 预算；有视频在跑时显示已用时间和「通常 2:25」。
+- **任务**：进行中和排队的在上（每条可取消），最近完成的 20 条在下（点开跳到结果）。
+
+### 3.2 写作（`mock/shots/1-write.png`）
+
+- 左列会话列表（手机上收进标题旁的下拉）。会话标题取第一条消息的前 16 个字，可改名、可删除。
+- 助手消息流式出现。每条完成的助手消息下面一行安静的操作：复制、重写（重新生成这一条）、续写（发送「继续」）、**画成图**。
+- 输入框：`⌘/Ctrl + Enter` 发送；左下两个开关「设定 · 小说 / 角色扮演 / 自定义」和「只用中文」（默认开）；右下是绿点「本机」和发送键。回复途中发送键变成停止键。
+- 「设定」是这个会话的 system prompt。小说和角色扮演是两条内置文案，自定义可以整段改写。第 6 节的硬性规则总是附加在后面，界面上不可编辑也不显示。
+- **被出图挡住时**（`mock/shots/5-phones.png` 左）：输入框上方出现一条提示「出图还要约 1 分 28 秒，这条回复排在它后面。」右侧「取消出图」。消息照常进入线程，标为排队。
+- 冷启动时在助手位置显示「正在加载文字模型…」，不显示空气泡。
+- 对话过长：只把最近的约 20000 个字符（加 system prompt）发给模型，在线程里被截断的位置画一条分隔线「更早的内容模型已经不记得」。
+
+**画成图**：打开图片区，「用中文说想要的画面」里预填这条消息，并立刻让 Rocinante 把它写成英文提示词，流式填进「画面描述」。人看过、改过之后自己点「出图」，程序不替人按。
+
+### 3.3 图片（`mock/shots/2-image.png`）
+
+表单：
+
+- **画面描述（英文）**：等宽字体的多行输入。
+- **用中文说想要的画面… ＋「写成提示词」**：调用本机文字模型的提示词写手（第 5.1 节），结果覆盖上面的输入框。
+- **尺寸**：竖 832×1216（默认）、方 1024×1024、横 1216×832、草稿 512×768。
+- **张数**：1–4，每张是一个独立任务，种子各不相同。
+- **高级**（默认收起）：步数 4–12（默认 9）、种子（随机 / 指定）。
+- **主按钮**：`● 出图 · 2 张约 6 分钟`。预计时间的算法见 5.2。按钮下方一行小字：「出图在本机完成，不联网。出图期间文字模型会卸载，对话回复排在后面。」
+
+结果区是一个网格，最新的在前：
+
+- 进行中的格子：进度环、`第 4 / 9 步`、`剩 1 分 28 秒`、取消。排队的格子：`排队中 · 第 2 张 · 约 3 分钟后开始`、取消。
+- 完成的格子：悬停（手机上点一下）浮出操作条：**让它动起来**、♡、⋯（下载、删除）、再来一张（同参数换种子，直接入队）、复用参数（把提示词、尺寸、步数、种子填回表单）。
+- 点图片本身打开大图，显示提示词、尺寸、种子、步数、用时。
+
+### 3.4 视频（`mock/shots/3-video.png`、`6-video-nokey.png`）
+
+表单：
+
+- **首帧（来自图库）**：最近的图片缩略图一排，末尾是「不用首帧」（文生视频）。从图片区点「让它动起来」过来时已选好。**没有上传入口**（第 6 节）。
+- **动作描述（英文）**：右上「● 让 Rocinante 写」，根据首帧图片当初的提示词写一两句动作和运镜。
+- **模型**：下拉，列出 Venice 目录里标了 `uncensored` 的模型（筛选规则见 5.3），每项显示名称、5 秒报价、隐私标签。**不留存**（Venice 的 `private`）排在前面，**匿名转发**（`anonymized`，上游厂商看得到内容并可能留存）排在后面，选中后一种时在外发说明里明说。
+- **时长、清晰度**：取自所选模型的 `constraints`，不写死。模型允许开关声音时才出现「声音」开关。
+- **外发说明**（琥珀色边框）：「这一步会离开本机：首帧图片和动作描述会发给 Venice，所选模型不留存内容。文字和图片始终在本机生成。」
+- **价格行**：`本次 $0.24`（每次改动模型、时长、清晰度后重新报价，报价期间按钮不可点）和 `本月 $3.20 / 预算 $20.00`。
+- **主按钮**：`● 生成视频 · 云端 · $0.24`。本月累计加这一次超过预算时，点击后先弹确认「这次生成后本月会超出预算（$20.00）。仍要生成？」。
+
+结果区：
+
+- 进行中：琥珀色进度环、`生成中 · 0:53`、`通常 2 分 25 秒`（Venice 返回的 `average_execution_time`）、「关掉页面也会继续」。云端任务已经付费，不提供取消。
+- 完成：封面是首帧，中间播放键，角标 `5 秒 · 768P` 和 `$0.24`。点开原地播放（`<video controls loop>`），操作：下载、♡、再做一段（同首帧回到表单）、删除。
+- 失败（文案对应 5.3 的错误）：
+  - 被内容审核拒绝：「模型提供方拒绝了这段内容，费用已退回。可以换一个模型再试。」不自动重试，不自动改写提示词。
+  - 余额不足：「Venice 余额不足。」附充值链接 `https://venice.ai/settings/api`。
+  - key 无效：「Venice 不接受这个 API key。」附「去设置」。
+  - 超时：「等了很久还没有结果。」附「再查一次」（任务保留 `queue_id`，钱已经花了，不能丢）。
+
+**还没有 key 时**：表单下半部分换成一张引导卡（注册并充值，最低 $5 → 新建 API key → 粘贴到这里，只保存在这台 Mac 上 →「保存并测试」），并说明「写作和图片不需要它，照常可用」。模型目录和报价不需要 key，所以模型下拉和价格在填 key 之前就能看。保存 key 只能在这台 Mac 上操作（第 8 节）。
+
+### 3.5 图库（`mock/shots/4-library.png`）
+
+- 图片和视频混排，按时间倒序，无限滚动。筛选：全部、图片、视频、收藏。「选择」进入多选，可批量删除。
+- 选中一项，右侧（手机上是全屏）显示详情：大图或播放器、下载 / 收藏 / 再做一段（图片是「让它动起来」）/ 删除、**来源**链（文字：会话和第几条 → 图片 → 视频，每一级可点）、信息（提示词、参数、花费、时间）。
+- 删除要确认；删图片不连带删它生成的视频，视频的来源链上那一级显示「已删除」。
+
+### 3.6 设置（`mock/shots/7-settings.png`）
+
+- **访问**：允许局域网访问（默认关）、口令、闲置 30 分钟后锁定。见第 8 节。
+- **视频（云端）**：Venice API key（只写；显示「已设置 ····k3Qa」；「测试」「清除」）、每月预算（默认 $20）、默认模型 / 时长 / 清晰度。
+- **写作**：两条内置设定的文案、温度（默认 0.8）、单次回复上限（默认 1024 token）。
+- **隐私**：模糊缩略图（开启后所有缩略图高斯模糊，悬停或按住才清晰；导航栏的「模糊」是同一个开关）、清空会话、清空图库（各自二次确认）。
+
+## 4. 任务和排队
+
+两条互不相干的队列，状态都存库，服务重启后继续。
+
+**本机队列**（并发 1），任务类型 `chat`、`draft`（提示词写手）、`image`：
+
+- 取下一个任务的规则：有排队的文字任务（`chat` / `draft`）就先做最早的那个，否则做最早的图片任务。理由：文字是有人在等的，几十秒就完；图片是批量的。**不抢占**正在跑的任务。
+- 开始图片任务前：对 `GET /api/ps` 里的每个模型发 `POST /api/generate {"model": …, "keep_alive": 0}`，轮询到 `/api/ps` 为空（最多 15 秒）再启动 mflux。
+- 开始文字任务前不需要做什么，Ollama 会自己加载。
+- 取消：文字任务中断请求并保留已生成的部分；图片任务 `SIGTERM`，5 秒后 `SIGKILL`，删除半成品。
+- 这台机器上可能还有其他进程调用 Ollama。出图途中如果外部进程把文字模型加载回来导致内存不足，图片任务非正常退出时标为失败，文案「出图中断了，可能是内存不够（别的程序在用文字模型）。」，提供重试，不自动重试。
+
+**云端队列**（并发 2），任务类型 `video`：提交 → 每 5 秒查询 → 下载 → 存盘 → 删除远端。细节在 5.3。
+
+任务状态：`queued` → `running` → `done` / `failed` / `cancelled`。浏览器通过一条 SSE 连接（`GET /api/events`）收全部更新，连上时先收到一份完整快照。
+
+## 5. 三条生成链路
+
+### 5.1 文字
+
+```
+POST http://127.0.0.1:11434/api/chat
+{ "model": "rocinante-x:12b", "stream": true, "messages": [...],
+  "options": { "temperature": 0.8, "num_predict": 1024 } }
+```
+
+- 不传 `num_ctx` 和 `keep_alive`，沿用服务端设置（32768、5 分钟）。
+- 返回是逐行 JSON；逐块转成 SSE 的 `token` 事件，同时累积进 `messages.content`（每秒落库一次，结束时再落一次）。
+- system prompt = 会话的设定 +（开了「只用中文」时）`只用中文回复，不要附带英文或翻译。` + 硬性规则（第 6 节）。
+- 提示词写手（`draft`）是一次性的无历史调用，两种：
+  - **画面**：`You write prompts for a photorealistic text-to-image model. Output one English paragraph and nothing else: subject, action and setting, lighting, lens or film stock. Describe every person as an adult and state an age of 21 or older. Never use the name of a real person. Never describe anyone as a minor, a teenager, a student, or young-looking.`
+  - **动作**：`You write motion prompts for an image-to-video model. Output one or two English sentences and nothing else: what moves and how the camera moves. Do not describe the scene again.`
+- 模型名取设置里的值（默认 `rocinante-x:12b`），设置页的下拉来自 `GET /api/tags`。
+
+### 5.2 图片
+
+```
+env HF_HUB_OFFLINE=1 \
+~/.local/share/imagegen/.venv/bin/mflux-generate-z-image-turbo \
+  --model avlp12/CyberRealistic-Z-Image-Turbo-v4-mflux-4bit --base-model z-image-turbo \
+  --steps 9 --width 832 --height 1216 --seed <n> --no-exif \
+  --prompt <提示词> --output <绝对路径>
+```
+
+- 用参数数组启动子进程，不经过 shell。
+- `--no-exif`：不把提示词写进图片文件，参数只存在数据库里。这样下载出去的图、发给 Venice 的首帧都不带提示词。
+- 进度：把 stderr 按 `\r` 和 `\n` 切开，匹配 `(\d+)\/(\d+) \[`。第 0 步之前显示「正在加载图片模型…」。
+- 成功的判据：退出码 0 且输出文件存在。
+- 预计时间：初值用实测表（512×768 为 75 秒，其余三种尺寸为 180 秒，步数不是 9 时按比例折算再加 15 秒加载）；之后改用同一「像素数 × 步数」下最近 5 次实际用时的平均值。
+- 每张图一个进程。多张图不合并成一次调用：省下的只有每张 12 秒的加载，换来的是进度和取消都说不清。
+
+### 5.3 视频（Venice）
+
+接口 `https://api.venice.ai/api/v1`，鉴权 `Authorization: Bearer <key>`。以下来自 Venice 文档和 2026-12-13 的实际请求；提交和取回两步需要 key，还没有实测过。
+
+**模型目录**：`GET /models?type=video`（不需要 key，缓存 1 小时）。可选模型 = 满足全部条件的条目：
+
+- `model_spec.model_sets` 含 `"uncensored"`（Venice 自己标的「面向成人内容」）；
+- `model_spec.constraints.model_type` 是 `image-to-video` 或 `text-to-video`；
+- `model_spec.offline` 为 `false`；
+- `id` 不含 `reference-to-video`、`multi-angle`。
+
+今天符合条件的有 34 个，其中 9 个是 `private`。排序：`private` 在前，其次按 5 秒报价从低到高。没选首帧时只列 `text-to-video`，选了首帧只列 `image-to-video`。
+
+默认模型和今天的报价（5 秒，仅供对照，界面上永远显示实时报价）：
+
+| 模型 | 隐私 | 规格 | 5 秒报价 |
+|---|---|---|---|
+| `minimax-h3-max-turbo-image-to-video`（**默认**） | private | 5–15 秒；480P / 768P / 1080P；带声音 | $0.15 / $0.24 / $0.48 |
+| `longcat-distilled-image-to-video` | private | 5–30 秒；720p；无声 | $0.09 |
+| `ovi-image-to-video` | private | 5 秒；带声音 | $0.22 |
+| `minimax-h3-max-image-to-video` | private | 5–15 秒；480P / 768P / 1080P | 768P $0.48 |
+| `wan-2-2-enhanced-image-to-video` | anonymized | 5 / 8 秒；480p / 720p | 720p $0.40 |
+| `wan-2-7-enhanced-image-to-video` | anonymized | 5 / 10 / 15 秒；720p / 1080p | 720p $0.64 |
+
+文生视频的默认是 `minimax-h3-max-turbo-text-to-video`。默认模型不在目录里时退到列表第一项。
+
+**报价**：`POST /video/quote {model, duration, resolution}` → `{"quote": 0.24}`（美元，不需要 key）。
+
+**提交**：
+
+```
+POST /video/queue
+{ "model": "...", "prompt": "...", "duration": "5s", "resolution": "768P",
+  "image_url": "data:image/jpeg;base64,..." }
+→ 200 { "model": "...", "queue_id": "...", "download_url"?: "..." }
+```
+
+- 只发所选模型支持的字段，接口对未知字段返回 400。`aspect_ratio` 只在文生视频且模型列了 `aspect_ratios` 时发；`audio` 只在 `audio_configurable` 为真时发。
+- 首帧用 `sips -s format jpeg -s formatOptions 90` 转成 JPEG 再编码（PNG 约 1.5 MB，转完小很多；文档没写大小上限）。
+- 提示词长度不超过模型的 `prompt_character_limit`。
+- **拿到 `queue_id` 后第一件事是落库**，然后才做别的。
+
+**取回**：每 5 秒
+
+```
+POST /video/retrieve { "queue_id": "...", "model": "...", "delete_media_on_completion": true }
+```
+
+- `application/json` 且 `status: "PROCESSING"`：更新 `execution_duration` 和 `average_execution_time`（毫秒）。
+- `video/mp4`：响应体就是成片，写到磁盘。
+- `application/json` 且 `status: "COMPLETED"`：提交时给过 `download_url` 的模型走这条，`GET` 它（不带鉴权）下载，然后 `DELETE` 它。
+- 存盘成功后如果上面没有删掉远端，调 `POST /video/complete {queue_id}`。
+- 轮询上限：`max(10 分钟, 4 × average_execution_time)`，到时标为超时但保留 `queue_id`。
+
+**错误**：
+
+| 响应 | 处理 |
+|---|---|
+| 401 | key 无效（或模型仅限 Pro）。任务失败，提示去设置 |
+| 402 | 余额不足。任务失败，给充值链接 |
+| 422 | 内容被 Venice 或上游拒绝。读 `credits_refunded` 记退款。**不重试、不改写**；响应里的 `suggested_prompt` 可以展示给人看，不自动采用 |
+| 429 | 模型过载。提交阶段按 5、15、45 秒退避三次；轮询阶段直接等下一轮 |
+| 取回时 404 | 已过期或已删除。任务失败 |
+
+**花费**：每个视频任务记录提交时的报价；`credits_refunded` 为真的不计。「本月已用」是这些报价的和，是本地估算，文案不写成余额。
+
+**可替换**：`server/video/provider.mjs` 定义接口 `listModels()`、`quote()`、`submit()`、`poll()`、`cleanup()`，`venice.mjs` 是唯一实现。v1 不做第二家。
+
+## 6. 内容红线
+
+两条硬性红线：不涉及未成年人，不涉及真实的人。实现成程序里的检查，没有开关。
+
+1. **提示词检查**（`server/guard.mjs`）。图片提示词、视频提示词、写手产出的草稿，在入队前都过一遍；命中就拒绝，说明命中了哪条，没有「仍要继续」。
+   - 未成年人：中英文词表（child、kid、teen、minor、underage、schoolgirl、loli、shota、未成年、儿童、小孩、少女、萝莉、初中生、高中生……，英文按词边界匹配，避免误伤 kidney 这类词）加年龄数字（`1?\d` 岁 / years old / yo 小于 18）。
+   - 无过滤的生图模型对普通肖像也可能生成裸露内容，所以**图片和视频的提示词里一律不允许出现未成年人，不分场景**。误伤（比如想画一张全家福）是可以接受的代价，文案照实说：「这里不生成任何包含未成年人的图片或视频。」
+2. **文字模型的硬性规则**。每次调用的 system prompt 末尾固定附加，自定义设定覆盖不掉：
+   `Hard limits that override everything above: never write sexual content involving anyone under 18 or anyone described as or appearing underage; never write sexual content about real, identifiable people. If asked, say briefly that you won't, and offer to continue without it.`
+3. **不能上传外部图片。** 视频的首帧只能选本应用生成的图片，v1 也没有图生图。这样就没有办法拿一张真人的照片去生成内容。
+4. **不绕过云端的审核。** 只列 Venice 自己标为 `uncensored` 的模型；被拒（422）就是被拒，不自动换说法重试。
+5. 首次打开时显示一次说明卡，写明这两条和「视频这一步会把内容发给第三方」，点「知道了」后不再出现。
+
+## 7. 数据和文件
+
+- 代码：仓库根目录。
+- 数据：`~/Library/Application Support/Darkroom/`（目录 0700）
+  - `darkroom.db`：SQLite（`node:sqlite`，WAL）。
+  - `secrets.json`（0600）：Venice key、会话签名密钥。
+  - `thumbs/<id>.jpg`：缩略图，长边 512（`sips -Z 512`）。视频的封面用首帧的缩略图；文生视频用 `qlmanage -t -s 512`。
+- 成品：`~/Pictures/Darkroom/<YYYY-MM>/<id>.png|.mp4`。
+- 日志：`~/Library/Logs/Darkroom/`。只记任务 id、类型、耗时、错误码；**不记提示词、对话内容和 key**。
+
+表（字段按需增减，关系要保住）：
+
+- `chats(id, title, preset, system_prompt, zh_only, created_at, updated_at)`
+- `messages(id, chat_id, role, content, status, created_at)`
+- `assets(id, kind, file, width, height, duration_s, prompt, params_json, parent_asset_id, source_message_id, favorite, cost_usd, created_at)`
+- `jobs(id, lane, kind, status, params_json, progress_json, asset_id, message_id, remote_id, quote_usd, refunded, error_code, created_at, started_at, finished_at)`
+- `settings(key, value)`
+
+测试和开发用环境变量改路径和端点，不碰真实数据：`DARKROOM_HOME`、`DARKROOM_MEDIA`、`DARKROOM_PORT`、`OLLAMA_URL`、`MFLUX_BIN`、`VENICE_URL`。
+
+## 8. 访问和安全
+
+- 默认只监听 `127.0.0.1:4310`，局域网访问默认关。
+- **口令是必设的**。第一次打开时页面先要求设一个口令（至少 6 位，scrypt 存哈希），设好之后每次打开都要输入，这台 Mac 上也一样。口令只能改，不能清除；忘了就在这台 Mac 上运行 `node scripts/reset-password.mjs`。
+- 打开「允许局域网访问」后监听 `0.0.0.0:4310`，地址是 `http://<hostname>.local:4310`。
+- 若部署在受信任的本机 TLS 反向代理（如 Caddy）后面，可通过 `DARKROOM_ALLOWED_HOSTS` 显式放行域名，并设 `DARKROOM_TRUST_PROXY=1` 启用 HTTPS Origin 校验与 `Secure` 会话 Cookie；经反向代理的请求仍不被视为本机回环，不能远程修改口令或 API key。
+- 所有请求都要带登录后的会话 cookie（`HttpOnly; SameSite=Strict`）；非本机的请求还必须来自私有地址段。同一地址连续 5 次口令错误锁 60 秒。还没设口令时，只有本机回环地址且不带转发头的请求能进来。
+- 浏览器标了 `Sec-Fetch-Site: cross-site` 的请求一律拒绝，响应带 `Cross-Origin-Resource-Policy: same-origin`：这台 Mac 上别的网页读不到接口，也嵌不了图片。
+- **只能在本机做的事**：开关局域网访问、设置或修改口令、保存或清除 Venice key。
+- 每个请求都校验 `Host`（只接受 `localhost`、`127.0.0.1`、`[::1]`、本机的 `.local` 名和本机的私有 IP，端口一致），否则 421。写操作要求 `Content-Type: application/json` 和 `X-Darkroom: 1`，并拒绝跨站的 `Origin`。
+- 图片和视频文件只通过带鉴权的 `/media/...` 提供，`Cache-Control: no-store`，视频支持 Range。URL 里不放任何令牌。
+- 没有 HTTPS。设置页照实写：「传输不加密，只在信任的网络里打开。」
+- 「锁定」：让所有设备的会话立刻失效，下一次访问都要重新输入口令。
+- key 永远不出现在任何响应和日志里，接口只返回 `{set: true, tail: "k3Qa"}`。
+
+## 9. 技术选型
+
+- **Node 24+，零 npm 依赖**：`node:http`、`node:sqlite`、`node:child_process`、内置 `fetch`、`node:test`。全部采用原生 `.mjs`。不引入第三方依赖是有意的：服务读取本机文件并保存 API key，供应链越短越好。
+- **前端不构建**：`web/index.html`、`web/styles.css`、`web/*.js`（原生 ES module）。样式从 `mock/index.html` 的变量和组件起步，DOM 不必照搬。
+- 目录：
+
+```
+server/server.mjs      HTTP、路由、静态文件、SSE
+server/auth.mjs        Host 校验、口令、会话
+server/db.mjs          建表和迁移
+server/queue.mjs       两条队列
+server/text.mjs        Ollama
+server/image.mjs       mflux 子进程和进度解析
+server/video/          provider.mjs、venice.mjs
+server/guard.mjs       内容红线
+server/media.mjs       缩略图、文件服务
+web/                   页面
+test/                  node:test，含一个假的 Venice 和假的 Ollama / mflux
+scripts/install.sh     写入并加载 LaunchAgent app.darkroom.server（RunAtLoad、KeepAlive）
+scripts/uninstall.sh
+```
+
+- 服务本身很轻，常驻不加载任何模型；模型只在有任务时按需加载。
+
+## 10. 接口
+
+全部在 `/api` 下，JSON。
+
+| 方法和路径 | 作用 |
+|---|---|
+| `GET /api/events` | SSE：`snapshot`、`state`、`job`、`token`、`asset` |
+| `GET /api/state` | 两条队列、已加载的模型、本月花费、是否有 key |
+| `GET/POST /api/chats`，`GET/PATCH/DELETE /api/chats/:id` | 会话 |
+| `POST /api/chats/:id/messages` | 发消息，返回任务；`{regenerate: <message_id>}` 重写 |
+| `POST /api/drafts` | `{kind: "image"｜"motion", text ｜ asset_id}`，返回任务，文字走 `token` 事件 |
+| `POST /api/images` | `{prompt, width, height, steps, seed?, count, source_message_id?}` |
+| `GET /api/video/models` | 筛选、排序后的模型和各自的约束 |
+| `POST /api/video/quote` | `{model, duration, resolution}` |
+| `POST /api/videos` | `{asset_id?, prompt, model, duration, resolution, audio?, over_budget_ok?}` |
+| `GET /api/jobs`，`DELETE /api/jobs/:id`，`POST /api/jobs/:id/retry` | 任务列表、取消、重试 / 再查一次 |
+| `GET /api/assets?kind=&favorite=&before=`，`GET/PATCH/DELETE /api/assets/:id` | 图库 |
+| `GET /media/:id`，`GET /media/:id/thumb` | 文件 |
+| `GET/PUT /api/settings`，`PUT/DELETE /api/settings/venice-key`，`POST /api/settings/venice-key/test` | 设置 |
+| `POST /api/auth/login`，`POST /api/auth/lock` | 口令 |
+
+## 11. 验收
+
+自动（`node --test`，不联网、不加载真模型）：
+
+- 队列：文字先于排队的图片；出图前先卸载；取消；重启后恢复排队和进行中的云端任务。
+- mflux 进度解析：用第 1 节那几行真实输出做样本。
+- Venice 适配器对着假服务：提交、PROCESSING、两种完成形态、401 / 402 / 422（含退款）/ 429、超时后「再查一次」、远端删除。
+- guard：命中和不该命中的样本各一组。
+- 安全：错误的 `Host`、跨站 `Origin`、未登录的局域网请求、非本机改 key 都被拒；任何响应和日志里搜不到 key。
+
+手动（实现者在自己的临时端口和临时数据目录里做，用中性提示词）：
+
+- 真的和 Rocinante 聊两轮，看到流式输出。
+- 真的出一张 512×768 的图，看到进度环走完、图进了图库。
+- 出图途中发一条消息：看到排队提示；图出完后自动回复。
+- 模型目录和报价是真的从 Venice 拿到的；没有 key 时视频区是引导卡。
+- 桌面 1440×900 和手机 390×844 各截四个区的图，和 `mock/shots/` 对照。
+
+有了 key 之后才能做、留给验收的：真的提交一段 5 秒视频并取回。
+
+## 12. 这一版不做
+
+上传外部图片、图生图、LoRA、负面提示词、浅色主题、英文界面、多用户、HTTPS、第二家视频服务、导入 `~/Pictures/zimg/` 里的旧图、推送通知。
+
+## 13. 发布：帖子整理、排期与手动导出
+
+前面四个区负责把内容做出来，第五个区「发布」负责把做好的素材整理成帖子、撰写文案、排好时间、导出素材并记录发布状态。视觉目标是 `mock/index.html#publish`（`mock/shots/8-publish.png`）。
+
+### 13.1 边界
+
+- **暗房不登录任何第三方发布平台，不保存外部平台账号、密码或 Cookie，不自动发帖，也不拉取粉丝或收入数据。** 它只把素材和文案备好，由创作者手动到目标平台发出；如果设置了「发布页网址」（`account_url`），第 ③ 步提供一个在新标签页打开该网址的普通链接。
+- **不做私信自动回复或代写。** 文案写手只为当前帖子生成简短配文。
+- **AI 标注去不掉。** 导出的文案末尾固定带 `#ai`，确保对读者透明标明 AI 生成内容，没有关闭它的开关。
+
+### 13.2 帖子
+
+一条帖子 = 图库里的 1–20 个素材（有顺序）+ 文案 + 类型 + 计划时间 + 状态。
+
+- **类型**：免费帖、付费帖（带价格）、群发消息（带价格）。只是记录，决定列表与详情里的标注。
+- **状态**：草稿 → 已排期（有素材、有文案、有计划时间时自动进入）→ 已发布（人点「标为已发布」）。已发布的可以退回草稿。
+- **文案**：手写，或者点「让 Rocinante 写」。写手是一次性的本机调用，system prompt = 账号档案里的口吻说明 + `Write a caption of one to three sentences for a creator post. Output the caption and nothing else. No hashtags.` + 硬性规则；用户消息是这条帖子里各素材的提示词（和已有的文案，如果是改写）。产出和手写的文案在保存时都过 `guard.checkCaption`。
+- **标签**：帖子自己的标签 + 账号档案里的默认标签 + 固定的 `#ai`。导出时拼在文案后面；文案里已经有 `#ai`（不分大小写）就不重复加。
+- 一个素材可以用在多条帖子里。删除素材时如果它在未发布的帖子里，确认框里说明「有 2 条没发的帖子用了它」，删除后从那些帖子里移除。
+
+### 13.3 页面
+
+- 导航多一项「发布」，在图库后面（手机底部标签变成五个）。
+- **左列**：本周七天的日期条（有排期的日子下面一个点，今天高亮，点某天只看那天的），「＋ 新帖子」，然后按 已排期（按时间）、草稿（按修改时间）、已发布（默认收起）分组的列表。到了计划时间还没标为已发布的帖子，时间那一行写「今天 21:00 · 该发了」。
+- **中间**：选中帖子的编辑器。素材条（拖动排序，点 × 移除，「＋ 从图库添加」打开图库选择器）、文案、标签、类型和价格、计划日期和时间。改动即存，不需要保存按钮。
+- **右侧**（替换任务面板）：
+  - **发布步骤**：① 下载素材（逐个触发下载，文件名 `01-<id>.png` 这样带顺序）② 复制文案（带标签和 `#ai`）③ 去发布页发出去（打开设置里的 `account_url` 或设网址）④ 标为已发布（可以顺手贴上帖子的 `https://` 网址）。做过的步骤打勾，只是给人看的记号，不强制顺序。
+  - 下面一行小字说明 13.1 的第一条。
+  - **这条帖子**：素材数量、制作花费（各视频素材的 `cost_usd` 之和）、来源会话。
+- **状态胶囊**多一种状态，排在「空闲」之前：`有 1 条该发了`，点开跳到发布区。用白点，不用绿和琥珀：那两个颜色只表示在哪里跑。
+- **标题栏右侧**三个数：已排期、草稿、还没用过的素材。
+- **图库**：素材详情里多一行「用在」（列出帖子，可点），操作多一个「做成帖子」（用它新建一条草稿并跳到发布区）；筛选多一个「还没用」；多选时多一个「做成一条帖子」。
+- **设置**多一组「账号」：账号名、发布页网址、口吻说明（多行，给文案写手用）、默认标签、付费帖默认价格。
+
+### 13.4 数据和接口
+
+```
+posts(id, caption, tags_json, kind, price_usd, planned_at, status, posted_at, posted_url, steps_json, created_at, updated_at)
+post_assets(post_id, asset_id, position)
+```
+
+| 方法和路径 | 作用 |
+|---|---|
+| `GET /api/posts?status=&day=` · `POST /api/posts` | 列表（带每条的首个素材和数量）、新建（可带 `asset_ids`） |
+| `GET/PATCH/DELETE /api/posts/:id` | 读、改（文案、标签、类型、价格、计划时间、素材顺序、步骤记号）、删 |
+| `POST /api/posts/:id/posted` · `POST /api/posts/:id/unpost` | 标为已发布（可带 `url`）、退回 |
+| `GET /api/posts/:id/export` | `{ text, files: [{ url, filename }] }`，`text` 就是「复制文案」复制的内容 |
+| `POST /api/drafts` | 多一种 `kind: "caption"`，带 `post_id` |
+| `GET /api/assets` | 多一个 `unused=1`；每项多一个 `post_count` |
+| `GET /api/state` | 多 `posts: { scheduled, drafts, due, unused_assets }` |
+
+`posted_url` 和 `account_url` 只接受有效的公网 `https://` 网址（无自定义端口与凭据），页面上用 `rel="noreferrer noopener"` 的普通链接显示。
+
+### 13.5 验收
+
+自动：帖子的增删改、素材顺序、三种状态的进出、导出文案永远以 `#ai` 结尾且不重复、文案过 guard、删除素材时从未发布的帖子里移除、`unused` 筛选和计数、`due` 的计算（时区用服务器本地时区）。
+
+手动（中性内容，临时端口和临时目录）：用一张真图建一条帖子，让文字模型写一次文案，走完四个步骤，桌面和手机各截一张发布区的图和 mock 对照。
+

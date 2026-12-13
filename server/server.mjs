@@ -1,0 +1,226 @@
+// HTTP: access checks, routing, static files, media and the SSE stream (design §8–§10).
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadConfig } from './config.mjs';
+import { createApp } from './app.mjs';
+import { matchRoute } from './api.mjs';
+import { bus, emit } from './bus.mjs';
+import { serveFile, thumbPath } from './media.mjs';
+import { HttpError } from './util.mjs';
+import { log } from './log.mjs';
+import { localHostnames } from './auth.mjs';
+
+const WEB_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
+const STATIC_TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml' };
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+  'Content-Security-Policy': "default-src 'self'; img-src 'self' blob: data:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+};
+const MAX_BODY = 1 << 20;
+
+function send(res, status, obj, headers = {}) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(body), ...headers });
+  res.end(body);
+}
+
+async function readJson(req) {
+  let size = 0;
+  const chunks = [];
+  for await (const c of req) {
+    size += c.length;
+    if (size > MAX_BODY) throw new HttpError(413, 'too_large');
+    chunks.push(c);
+  }
+  if (!size) return {};
+  try {
+    const v = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch { throw new HttpError(400, 'bad_json'); }
+}
+
+/** Write requests: JSON, X-Darkroom: 1, and no cross-site Origin (design §8). */
+function checkWrite(req, https = false) {
+  if (req.method === 'GET' || req.method === 'HEAD') return null;
+  const type = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  if (type !== 'application/json') return 'content_type';
+  if (req.headers['x-darkroom'] !== '1') return 'missing_header';
+  const origin = req.headers.origin;
+  const scheme = https ? 'https' : 'http';
+  if (origin && origin !== `${scheme}://${req.headers.host}`) return 'cross_origin';
+  if (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site'])) return 'cross_site';
+  return null;
+}
+
+function staticFiles() {
+  const files = new Map();
+  for (const name of fs.readdirSync(WEB_DIR)) {
+    const ext = path.extname(name);
+    if (STATIC_TYPES[ext]) files.set(`/${name}`, path.join(WEB_DIR, name));
+  }
+  files.set('/', path.join(WEB_DIR, 'index.html'));
+  return files;
+}
+
+export function createServer(app) {
+  const statics = staticFiles();
+  const sseClients = new Set();
+  app.auth.onLock(() => { for (const c of sseClients) c.end(); });
+
+  const handler = async (req, res) => {
+    const url = new URL(req.url, 'http://x');
+    const p = url.pathname;
+    try {
+      if (!app.auth.checkHost(req)) return send(res, 421, { error: 'misdirected' });
+      if (!app.auth.addressAllowed(req)) return send(res, 403, { error: 'forbidden' });
+      const local = app.auth.isLocal(req);
+      if (!local && !app.settings().lan_access && !app.auth.isAllowedHost(req)) return send(res, 403, { error: 'lan_disabled' });
+
+      if ((req.method === 'GET' || req.method === 'HEAD') && statics.has(p)) {
+        const file = statics.get(p);
+        const type = STATIC_TYPES[path.extname(file)];
+        res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': type, 'Cache-Control': 'no-cache' });
+        if (req.method === 'HEAD') return res.end();
+        return fs.createReadStream(file).pipe(res);
+      }
+
+      const isApi = p.startsWith('/api/');
+      const isMedia = p.startsWith('/media/');
+      if (!isApi && !isMedia) return send(res, 404, { error: 'not_found' });
+
+      // Another site open in a browser on this Mac must not reach the API or the pictures (design §8).
+      if (req.headers['sec-fetch-site'] === 'cross-site') return send(res, 403, { error: 'cross_site' });
+      const writeProblem = checkWrite(req, app.auth.isHttps(req));
+      if (writeProblem) return send(res, 403, { error: writeProblem });
+
+      const m = isApi ? matchRoute(req.method, p) : null;
+      const who = app.auth.authenticate(req);
+      if (!(m?.opts.public) && !who.ok) {
+        return send(res, who.status, { error: who.code, password_set: app.auth.passwordSet(), local });
+      }
+
+      if (isMedia) {
+        const mm = /^\/media\/([\w-]+)(\/thumb)?$/.exec(p);
+        if (!mm || (req.method !== 'GET' && req.method !== 'HEAD')) return send(res, 404, { error: 'not_found' });
+        const asset = app.store.getAsset(mm[1]);
+        if (!asset) return send(res, 404, { error: 'not_found' });
+        if (mm[2]) {
+          const t = thumbPath(app.cfg.dataDir, asset.id);
+          if (fs.existsSync(t)) return serveFile(req, res, t);
+          if (asset.kind === 'image') return serveFile(req, res, asset.file);
+          return send(res, 404, { error: 'no_thumb' });
+        }
+        // 「下载素材」 numbers the files in posting order: 01-<id>.png (design §13.3).
+        const n = Number(url.searchParams.get('n'));
+        const stem = Number.isInteger(n) && n >= 1 && n <= 99 ? `${String(n).padStart(2, '0')}-${asset.id}` : `darkroom-${asset.id}`;
+        const download = url.searchParams.get('download') === '1' ? `${stem}${path.extname(asset.file)}` : undefined;
+        return serveFile(req, res, asset.file, { download });
+      }
+
+      if (p === '/api/events' && req.method === 'GET') return openStream(req, res, who);
+      if (!m) return send(res, 404, { error: 'not_found' });
+      app.auth.touch();
+
+      const body = req.method === 'GET' ? {} : await readJson(req);
+      const headers = {};
+      const after = [];
+      const result = await m.handler({
+        app, req, body, params: m.params, query: url.searchParams, local,
+        setHeader: (k, v) => { headers[k] = v; },
+        afterResponse: (fn) => after.push(fn),
+        emitAsset: (data) => emit('asset', data),
+      });
+      send(res, 200, result ?? { ok: true }, headers);
+      for (const fn of after) setTimeout(fn, 20);
+    } catch (err) {
+      if (err instanceof HttpError) return send(res, err.status, { error: err.code, message: err.message !== err.code ? err.message : undefined, ...(err.extra || {}) });
+      log('http_error', { code: err?.code || err?.name || 'error' });
+      if (!res.headersSent) send(res, 500, { error: 'internal' });
+      else res.end();
+    }
+  };
+
+  function openStream(req, res) {
+    res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+    const write = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+    write('snapshot', {
+      state: app.getState(),
+      jobs: [...app.store.activeJobs(), ...app.store.recentJobs(20)].map(app.publicJob),
+      settings: app.settings(),
+    });
+    const onEvent = ({ type, data }) => write(type, data);
+    bus.on('event', onEvent);
+    const ping = setInterval(() => res.write(': ping\n\n'), 25000);
+    const client = { end: () => res.end() };
+    sseClients.add(client);
+    req.on('close', () => { clearInterval(ping); bus.off('event', onEvent); sseClients.delete(client); });
+  }
+
+  const server = http.createServer(handler);
+  server.keepAliveTimeout = 5000;
+  return server;
+}
+
+/** Start everything. Returns { app, server, url, close }. */
+export async function startServer(overrides = {}) {
+  const cfg = loadConfig(overrides);
+  const app = createApp(cfg);
+  let server = createServer(app);
+
+  const hostFor = () => (app.settings().lan_access && app.auth.passwordSet() ? cfg.lanHost : '127.0.0.1');
+  const listen = (srv, host) => new Promise((resolve, reject) => {
+    srv.once('error', reject);
+    srv.listen(cfg.port, host, () => { srv.off('error', reject); resolve(); });
+  });
+
+  await listen(server, hostFor());
+  const port = server.address().port;
+  cfg.port = port;
+  app.setPort(port);
+  app.lanName = () => [...localHostnames()].find((h) => h.endsWith('.local')) || 'localhost';
+  // Switching LAN access on or off rebinds the socket (127.0.0.1 ⇄ 0.0.0.0).
+  app.relisten = async () => {
+    const host = hostFor();
+    if (server.address()?.address === host) return;
+    const old = server;
+    await new Promise((r) => { old.close(r); old.closeAllConnections(); });
+    server = createServer(app);
+    await listen(server, host);
+    app.auth.refreshHosts();
+    log('listening', { host, port });
+  };
+  app.start();
+  log('listening', { host: hostFor(), port });
+
+  return {
+    app,
+    get server() { return server; },
+    url: `http://127.0.0.1:${port}`,
+    port,
+    async close() {
+      await new Promise((r) => { server.close(r); server.closeAllConnections(); });
+      await app.stop();
+    },
+  };
+}
+
+// Run directly: node server/server.mjs
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.umask(0o077); // the database, pictures and logs are for this user only
+  const s = await startServer();
+  process.stdout.write(`暗房 listening on ${s.url}\n`);
+  let closing = false;
+  const shutdown = async () => {
+    if (closing) return;
+    closing = true;
+    await s.close().catch(() => {});
+    process.exit(0);
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+}

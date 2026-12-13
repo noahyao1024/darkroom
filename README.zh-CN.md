@@ -1,0 +1,77 @@
+# 暗房（Darkroom）
+
+面向 Apple Silicon Mac 的本地优先创作工作台：用本机或 OpenAI 兼容网关的文字模型写作、用本机 `mflux`（Z-Image-Turbo）出图、调 Venice API 把图片生成视频，并在「发布」区排期整理、导出素材与文案。
+
+**零 npm 依赖**：后端完全基于 Node.js 24 内置模块（`node:http`、`node:sqlite`、`node:child_process`、`fetch`、`node:test`），前端为无构建原生 ES Module。
+
+[English](README.md) · [设计规格](docs/design.md) · [MIT 许可证](LICENSE)
+
+![发布区](mock/shots/8-publish.png)
+
+## 特性
+
+- **颜色只表达算力位置**：绿点表示本地（不联网、零费用），琥珀点表示云端（发往 Venice、按次计费，提交前实时报价）。
+- **面向 16 GB 统一内存的排队调度**：本机队列并发为 1，交互式文字任务优先于尚未开始的图片任务；启动 `mflux` 出图前自动卸载 Ollama 已驻留模型，避免统一内存爆满。
+- **完整溯源链路**：写作会话 →「画成图」→ 图片 →「让它动起来」→ 视频 →「做成帖子」。所有任务落 SQLite，关闭浏览器或重启服务均可恢复。
+- **平台无关的「发布」工作台**：从图库挑选 1–20 个素材拖拽排序、按账号口吻生成配文、在周视图排期，按「下载编号素材 → 复制带 `#ai` 标签文案 → 打开目标发布页 → 标为已发布」四步手动发出，不保存任何第三方平台账号、密码或 Cookie。
+- **写进程序的内容红线与隐私保护**：未成年人与真实人物拦截写死在 `server/guard.mjs`（无开关、无外部图片上传入口），出图默认 `--no-exif` 剥离提示词元数据；强制 `scrypt` 口令登录、校验 `Host` / `Origin` / `Sec-Fetch-Site`，日志只记任务元数据，绝不记录提示词、对话正文或 API Key。
+- **支持本机 Ollama 与远程 OpenAI `/v1` 兼容网关**：既可直连本机 Ollama（`127.0.0.1:11434`），也可通过 `OPENAI_BASE_URL` + `LLM_API_KEY` 接入远程 OpenAI 兼容网关。
+
+## 环境要求
+
+- **macOS（Apple Silicon）**（缩略图与首帧转换使用系统自带 `sips` / `qlmanage`）。
+- **Node.js 24+**（无需 `npm install`）。
+- **文字后端**：本机 [Ollama](https://ollama.com/) 或任意 OpenAI `/v1` 兼容接口。
+- **图片后端**：[`mflux`](https://github.com/filipstrand/mflux)（`mflux-generate-z-image-turbo`）。
+- **视频后端**（可选）：[Venice](https://venice.ai/) API Key（未配置时写作、出图、图库和发布排期均可正常使用）。
+
+## 快速启动
+
+```sh
+node server/server.mjs
+# 浏览器打开 http://127.0.0.1:4310
+```
+
+首次打开会要求设置至少 6 位口令（`scrypt` 哈希存储），之后本机与局域网访问均需输入口令。若忘记口令，在宿主机终端运行：
+
+```sh
+node scripts/reset-password.mjs
+```
+
+### 安装为 macOS 常驻服务（LaunchAgent）
+
+```sh
+scripts/install.sh      # 安装并启动 ~/Library/LaunchAgents/app.darkroom.server.plist
+scripts/uninstall.sh    # 移除常驻服务（保留数据库、成品与日志）
+```
+
+## 环境变量配置
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `DARKROOM_PORT` | `4310` | HTTP 监听端口 |
+| `DARKROOM_HOME` | `~/Library/Application Support/Darkroom` | SQLite 数据库、`secrets.json`（`0600`）与缩略图目录 |
+| `DARKROOM_MEDIA` | `~/Pictures/Darkroom` | 生成的图片与视频目录（`<YYYY-MM>/<id>.png\|.mp4`） |
+| `DARKROOM_LOGS` | `~/Library/Logs/Darkroom` | 日志目录（仅记任务 ID、耗时、错误码） |
+| `OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama 地址（若以 `/v1` 结尾则自动切换为 OpenAI 兼容模式） |
+| `OPENAI_BASE_URL` | *(未设置)* | OpenAI `/v1` 兼容网关地址（优先于 `OLLAMA_URL`） |
+| `LLM_API_KEY` | *(未设置)* | 访问文字网关时附带的 `Bearer` Token |
+| `DARKROOM_TEXT_MODEL` | `rocinante-x:12b` | 默认文字模型（可在设置页切换） |
+| `MFLUX_BIN` | `~/.local/share/imagegen/.venv/bin/mflux-generate-z-image-turbo` | `mflux` 可执行文件路径 |
+| `MFLUX_MODEL` | `avlp12/CyberRealistic-Z-Image-Turbo-v4-mflux-4bit` | `mflux` `--model` 参数 |
+| `MFLUX_BASE_MODEL` | `z-image-turbo` | `mflux` `--base-model` 参数 |
+| `VENICE_URL` | `https://api.venice.ai/api/v1` | Venice API 地址 |
+| `DARKROOM_ALLOWED_HOSTS` | *(未设置)* | 反向代理模式下允许的域名列表（逗号分隔） |
+| `DARKROOM_TRUST_PROXY` | `0` | 设为 `1` 时信任本机 TLS 反向代理的 `X-Forwarded-Proto: https` 并启用 `Secure` Cookie |
+
+## 开发与测试
+
+全部自动化测试均基于内置假服务（`test/fakes/`）离线运行，不联网、不加载真模型、不触碰真实数据目录：
+
+```sh
+node --test
+```
+
+## 许可证
+
+[MIT](LICENSE)

@@ -1,0 +1,541 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>暗房</title>
+<!--
+  Visual target for Darkroom. Static: fixed content, wired to nothing.
+  Views:   #write  #image  #video  #library  #publish  #settings
+  States:  ?state=busy   an image job is running while the user is in 写作
+           ?state=nokey  视频 before a Venice key is saved
+           ?sheet=queue  phone: the task sheet is open
+  Board:   ?board=phones three phone frames side by side (for screenshots)
+  All pictures are CSS gradients. Keep sample content neutral.
+-->
+<style>
+:root {
+  --bg: #0b0b0d; --surface: #131316; --raised: #1a1a1f; --hover: #202026;
+  --line: #26262c; --line-soft: #1c1c21;
+  --text: #ededf0; --text-2: #a3a3ad; --text-3: #6d6d78;
+  --local: #4fd1a5; --cloud: #f2b54a; --danger: #ff6464; --safelight: #ff4a3d;
+  --r-s: 8px; --r-m: 12px; --r-l: 18px;
+  --font: -apple-system, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+  --mono: "SF Mono", ui-monospace, Menlo, monospace;
+}
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; }
+body { background: var(--bg); color: var(--text); font: 14px/1.55 var(--font); -webkit-font-smoothing: antialiased; overflow: hidden; }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+
+/* shell */
+.app { display: grid; grid-template-columns: 76px 1fr; height: 100vh; }
+.rail { border-right: 1px solid var(--line-soft); display: flex; flex-direction: column; align-items: center; padding: 18px 0 14px; gap: 4px; }
+.logo { width: 34px; height: 34px; border-radius: 10px; background: #17171b; border: 1px solid var(--line); display: grid; place-items: center; margin-bottom: 18px; }
+.logo i { width: 9px; height: 9px; border-radius: 50%; background: var(--safelight); box-shadow: 0 0 12px 2px rgba(255,74,61,.55); }
+.rail a { width: 60px; padding: 9px 0 7px; border-radius: var(--r-m); display: flex; flex-direction: column; align-items: center; gap: 3px; color: var(--text-3); font-size: 11px; text-decoration: none; }
+.rail a.on { background: var(--raised); color: var(--text); }
+.rail .grow { flex: 1; }
+.view { display: none; height: 100vh; min-width: 0; }
+body[data-view="write"] #v-write, body[data-view="image"] #v-image, body[data-view="video"] #v-video,
+body[data-view="library"] #v-library, body[data-view="publish"] #v-publish, body[data-view="settings"] #v-settings { display: grid; }
+.cols { grid-template-columns: minmax(0,1fr) 312px; }
+.page { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.head { display: flex; align-items: center; gap: 12px; padding: 18px 28px 14px; }
+.head h1 { font-size: 19px; font-weight: 650; letter-spacing: .01em; }
+.head .sub { color: var(--text-3); font-size: 12.5px; }
+.head .sp { flex: 1; }
+.body { flex: 1; min-height: 0; overflow: hidden; }
+
+/* where a thing runs: the only two colors in the interface */
+.where { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); white-space: nowrap; }
+.where::before, .dot { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--local); display: inline-block; flex: none; }
+.where.cloud::before, .dot.cloud { background: var(--cloud); }
+.chip { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line); color: var(--text-2); font-size: 12.5px; white-space: nowrap; }
+.chip.on { background: var(--text); color: #111; border-color: var(--text); font-weight: 600; }
+.chip small { color: var(--text-3); font-size: 11.5px; }
+.chip.on small { color: #555; }
+.status { height: 30px; padding: 0 12px 0 10px; border-radius: 999px; background: var(--raised); border: 1px solid var(--line); display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.btn { height: 34px; padding: 0 14px; border-radius: var(--r-s); border: 1px solid var(--line); color: var(--text); font-size: 13px; display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+.btn.go { height: 46px; width: 100%; justify-content: center; background: var(--text); color: #101012; border: 0; border-radius: var(--r-m); font-weight: 650; font-size: 14.5px; }
+.btn.go span { font-weight: 500; color: #4a4a52; }
+.label { font-size: 12px; color: var(--text-3); margin: 18px 0 8px; display: flex; align-items: center; gap: 8px; }
+.label:first-child { margin-top: 0; }
+.label .sp { flex: 1; }
+.field { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-m); padding: 12px 14px; color: var(--text); }
+.field.mono { font: 13px/1.6 var(--mono); color: #d6d6dc; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.note { font-size: 12px; color: var(--text-3); line-height: 1.6; }
+.quiet { color: var(--text-3); font-size: 12.5px; display: inline-flex; gap: 14px; }
+.quiet b { color: var(--text); font-weight: 550; }
+
+/* task panel (desktop right column) */
+.side { border-left: 1px solid var(--line-soft); padding: 18px 16px; overflow: hidden; display: flex; flex-direction: column; gap: 12px; }
+.side h2 { font-size: 12px; font-weight: 600; color: var(--text-3); letter-spacing: .04em; margin: 6px 2px 0; }
+.card { background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--r-m); padding: 12px 14px; }
+.card .t { font-size: 13px; display: flex; align-items: center; gap: 8px; }
+.card .d { font-size: 12px; color: var(--text-3); margin-top: 3px; font-variant-numeric: tabular-nums; }
+.bar { height: 3px; border-radius: 3px; background: var(--line); margin-top: 10px; overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--local); border-radius: 3px; }
+.bar.cloud i { background: var(--cloud); }
+.job { display: flex; gap: 10px; align-items: center; padding: 8px 2px; }
+.job .th { width: 38px; height: 38px; border-radius: 8px; flex: none; }
+.job .t { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.job .d { font-size: 11.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.job .x { margin-left: auto; color: var(--text-3); font-size: 12px; }
+
+/* placeholder pictures */
+.ph { background-color: #15161b; background-size: cover; position: relative; overflow: hidden; }
+.ph::after { content: ""; position: absolute; inset: 0; background: radial-gradient(120% 90% at 50% 40%, transparent 55%, rgba(0,0,0,.55)); }
+.p1 { background-image: radial-gradient(22% 14% at 70% 28%, rgba(255,176,92,.85), transparent 70%), radial-gradient(16% 10% at 30% 22%, rgba(255,120,80,.6), transparent 70%), radial-gradient(30% 20% at 58% 62%, rgba(74,120,170,.55), transparent 72%), linear-gradient(180deg, #1b2534, #0f1218 70%); }
+.p2 { background-image: radial-gradient(26% 16% at 28% 34%, rgba(110,190,200,.6), transparent 70%), radial-gradient(18% 12% at 74% 58%, rgba(255,150,110,.6), transparent 70%), linear-gradient(200deg, #20303a, #12131a 75%); }
+.p3 { background-image: radial-gradient(40% 24% at 50% 30%, rgba(255,205,140,.7), transparent 72%), radial-gradient(22% 16% at 22% 70%, rgba(190,96,70,.5), transparent 70%), linear-gradient(180deg, #3a2a22, #14110f 78%); }
+.p4 { background-image: radial-gradient(24% 16% at 66% 40%, rgba(150,130,230,.55), transparent 70%), radial-gradient(18% 12% at 30% 60%, rgba(240,120,150,.5), transparent 70%), linear-gradient(160deg, #221f35, #101017 75%); }
+.p5 { background-image: radial-gradient(34% 20% at 40% 66%, rgba(90,160,130,.55), transparent 72%), radial-gradient(16% 10% at 72% 26%, rgba(240,220,160,.6), transparent 70%), linear-gradient(180deg, #1c2a26, #0f1413 75%); }
+.p6 { background-image: radial-gradient(28% 18% at 54% 44%, rgba(230,230,240,.4), transparent 72%), linear-gradient(190deg, #2a2c33, #111216 75%); }
+body.blur .ph.media { filter: blur(18px) saturate(.7); }
+
+/* 写作 */
+.write { display: grid; grid-template-columns: 232px minmax(0,1fr); height: 100%; }
+.sessions { padding: 4px 12px 16px 20px; border-right: 1px solid var(--line-soft); }
+.sessions .s { padding: 9px 12px; border-radius: var(--r-s); color: var(--text-2); font-size: 13.5px; display: flex; justify-content: space-between; gap: 8px; }
+.sessions .s.on { background: var(--raised); color: var(--text); }
+.sessions .s small { color: var(--text-3); font-size: 11.5px; }
+.thread { display: flex; flex-direction: column; min-height: 0; height: 100%; }
+.msgs { flex: 1; min-height: 0; overflow: hidden; padding: 6px 36px 0; display: flex; flex-direction: column; justify-content: flex-end; gap: 18px; }
+.msgs > * { max-width: 680px; width: 100%; margin: 0 auto; }
+.me { display: flex; justify-content: flex-end; }
+.me p { background: var(--raised); border-radius: 16px 16px 4px 16px; padding: 9px 14px; max-width: 78%; }
+.ai p { font-size: 15px; line-height: 1.85; margin-bottom: .7em; color: #e4e4e8; }
+.ai .acts { display: flex; gap: 16px; color: var(--text-3); font-size: 12.5px; margin-top: 2px; }
+.ai .acts b { color: var(--text); font-weight: 550; display: inline-flex; gap: 5px; align-items: center; }
+.ai .acts svg { width: 14px; height: 14px; }
+.caret { display: inline-block; width: 7px; height: 16px; background: var(--text); vertical-align: -2px; border-radius: 1px; }
+.composer { padding: 14px 36px 22px; }
+.composer > * { max-width: 680px; margin-left: auto; margin-right: auto; }
+.wait { display: none; align-items: center; gap: 10px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-m); padding: 10px 14px; margin-bottom: 10px; font-size: 13px; color: var(--text-2); }
+.wait .sp { flex: 1; } .wait u { color: var(--text); text-decoration: none; font-weight: 550; white-space: nowrap; }
+body.busy .wait { display: flex; } body.busy .streaming { display: none; }
+.box { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-l); padding: 12px 12px 10px 16px; }
+.box .ta { color: var(--text-3); font-size: 15px; min-height: 44px; }
+.box .ft { display: flex; align-items: center; gap: 8px; }
+.box .ft .sp { flex: 1; }
+.send { width: 34px; height: 34px; border-radius: 50%; background: var(--text); color: #111; display: grid; place-items: center; }
+.send svg { width: 17px; height: 17px; stroke-width: 2.2; }
+
+/* 图片 / 视频 */
+.maker { display: grid; grid-template-columns: 392px minmax(0,1fr); height: 100%; }
+.form { padding: 4px 20px 20px 28px; overflow: hidden; display: flex; flex-direction: column; }
+.form .end { margin-top: auto; padding-top: 16px; }
+.results { padding: 4px 24px 20px 8px; overflow: hidden; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 12px; }
+.tile { aspect-ratio: 832/1216; border-radius: var(--r-m); position: relative; }
+.tile.wide { aspect-ratio: 16/9; }
+.tile .cap { position: absolute; z-index: 1; left: 10px; right: 10px; bottom: 9px; display: flex; justify-content: space-between; font-size: 11.5px; color: rgba(255,255,255,.82); font-variant-numeric: tabular-nums; }
+.tile .play { position: absolute; z-index: 1; inset: 0; margin: auto; width: 40px; height: 40px; border-radius: 50%; background: rgba(0,0,0,.5); backdrop-filter: blur(6px); display: grid; place-items: center; }
+.tile .play svg { width: 16px; height: 16px; fill: #fff; stroke: none; margin-left: 2px; }
+.tile.sel { outline: 2px solid var(--text); outline-offset: 2px; }
+.tile.run { background: var(--surface); border: 1px solid var(--line); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--text-2); font-size: 12.5px; text-align: center; }
+.tile.run::after { display: none; }
+.tile.run b { color: var(--text); font-size: 13.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tile.run u { text-decoration: none; color: var(--text-3); font-size: 12px; margin-top: 4px; }
+.ring { width: 54px; height: 54px; transform: rotate(-90deg); stroke-width: 3; }
+.ring .bg { stroke: var(--line); } .ring .fg { stroke: var(--local); stroke-dasharray: 138.2; stroke-dashoffset: 76.8; }
+.ring.cloud .fg { stroke: var(--cloud); stroke-dashoffset: 88; }
+.over { position: absolute; z-index: 2; left: 8px; right: 8px; bottom: 8px; background: rgba(16,16,19,.82); backdrop-filter: blur(14px); border: 1px solid rgba(255,255,255,.08); border-radius: 10px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
+.over b { font-weight: 600; display: flex; gap: 6px; align-items: center; } .over span { color: var(--text-2); }
+.over svg { width: 14px; height: 14px; } .over i { margin-left: auto; font-style: normal; font-weight: 400; color: var(--text-2); }
+.frames { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
+.frames .tile { border-radius: 8px; }
+.frames .none { aspect-ratio: 832/1216; border: 1px dashed var(--line); border-radius: 8px; display: grid; place-items: center; text-align: center; font-size: 11.5px; color: var(--text-3); line-height: 1.4; }
+.out { border: 1px solid rgba(242,181,74,.32); background: rgba(242,181,74,.06); border-radius: var(--r-m); padding: 10px 12px; font-size: 12.5px; color: #d9c08f; line-height: 1.6; display: flex; gap: 9px; }
+.out .dot { margin-top: 7px; }
+.price { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--text-2); margin: 12px 2px 10px; font-variant-numeric: tabular-nums; }
+.price b { color: var(--text); font-weight: 600; }
+.select { display: flex; align-items: center; gap: 8px; }
+.select .sp { flex: 1; }
+.tag { font-size: 11px; padding: 2px 7px; border-radius: 5px; background: var(--raised); color: var(--text-2); border: 1px solid var(--line); white-space: nowrap; }
+.haskey > .label:first-child { margin-top: 18px; }
+.setup { display: none; }
+.setup ol { padding-left: 18px; color: var(--text-2); font-size: 13px; line-height: 2; margin: 6px 0 12px; }
+body.nokey .setup { display: block; } body.nokey .status.setup { display: inline-flex; } body.nokey .haskey { display: none; }
+
+/* 图库 */
+.lib { padding: 4px 24px 20px 28px; overflow: hidden; height: 100%; }
+.lib .grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); margin-top: 14px; }
+.detail { border-left: 1px solid var(--line-soft); padding: 18px 18px; overflow: hidden; }
+.detail .big { aspect-ratio: 832/1216; border-radius: var(--r-m); max-height: 380px; margin: 0 auto; display: block; }
+.chain { display: flex; flex-direction: column; margin-top: 4px; }
+.chain .n { display: flex; gap: 10px; align-items: center; padding: 7px 0; font-size: 13px; }
+.chain .n .k { width: 34px; color: var(--text-3); font-size: 12px; flex: none; }
+.chain .n.cur { color: var(--text); font-weight: 600; } .chain .n { color: var(--text-2); }
+.kv { display: grid; grid-template-columns: 64px 1fr; gap: 5px 10px; font-size: 12.5px; color: var(--text-2); }
+.kv dt { color: var(--text-3); }
+
+/* 设置 */
+.set { max-width: 640px; padding: 4px 28px 20px; }
+.set .line { display: flex; align-items: center; gap: 12px; padding: 13px 0; border-bottom: 1px solid var(--line-soft); font-size: 14px; }
+.set .line .sp { flex: 1; } .set .line small { display: block; color: var(--text-3); font-size: 12px; }
+.set .v { color: var(--text-2); font-size: 13px; }
+.sw { width: 38px; height: 22px; border-radius: 11px; background: var(--line); position: relative; flex: none; }
+.sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; }
+.sw.on { background: var(--local); } .sw.on::after { left: 18px; }
+
+/* 发布 (publishing desk) */
+.pub { display: grid; grid-template-columns: 340px minmax(0,1fr); height: 100%; }
+.plist { padding: 4px 14px 16px 24px; border-right: 1px solid var(--line-soft); overflow: hidden; }
+.week { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; margin: 2px 0 14px; }
+.week div { text-align: center; padding: 7px 0 6px; border-radius: var(--r-s); font-size: 11px; color: var(--text-3); }
+.week div b { display: block; font-size: 14px; font-weight: 550; color: var(--text-2); margin-top: 1px; }
+.week div.today { background: var(--raised); } .week div.today b { color: var(--text); }
+.week div i { display: block; width: 4px; height: 4px; border-radius: 50%; margin: 4px auto 0; background: transparent; }
+.week div.has i { background: var(--text); }
+.grp { font-size: 12px; color: var(--text-3); margin: 14px 4px 6px; display: flex; justify-content: space-between; }
+.prow { display: flex; gap: 10px; align-items: center; padding: 8px; border-radius: var(--r-s); }
+.prow.on { background: var(--raised); }
+.prow .th { width: 40px; height: 52px; border-radius: 6px; flex: none; }
+.prow .t { font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
+.prow .d { font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.prow .due { color: var(--text); font-weight: 550; }
+.ped { padding: 4px 28px 20px 24px; overflow: hidden; max-width: 720px; }
+.pmedia { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+.pmedia .add { aspect-ratio: 832/1216; border: 1px dashed var(--line); border-radius: var(--r-m); display: grid; place-items: center; text-align: center; font-size: 12px; color: var(--text-3); line-height: 1.5; }
+.pmedia .tile .n { position: absolute; z-index: 1; top: 7px; left: 8px; font-size: 11px; color: rgba(255,255,255,.8); }
+.tagrow { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; align-items: center; }
+.tagrow .tag.lock { color: var(--text); border-color: #3a3a42; }
+.steps { display: flex; flex-direction: column; gap: 2px; }
+.step { display: flex; gap: 10px; align-items: center; padding: 10px 2px; border-bottom: 1px solid var(--line-soft); font-size: 13px; }
+.step .k { width: 20px; height: 20px; border-radius: 50%; border: 1px solid var(--line); display: grid; place-items: center; font-size: 11px; color: var(--text-3); flex: none; }
+.step.done .k { background: var(--text); color: #111; border-color: var(--text); }
+.step .sp { flex: 1; } .step .btn { height: 28px; padding: 0 10px; font-size: 12.5px; }
+
+/* phone */
+.tabbar, .phonehead, .sheet { display: none; }
+@media (max-width: 760px) {
+  .app { grid-template-columns: 1fr; }
+  .rail, .side, .detail, .sessions, .head .sub, .head .status.desk { display: none; }
+  .cols, .write, .maker { grid-template-columns: 1fr; }
+  .view { height: calc(100vh - 62px); }
+  .head { padding: 54px 16px 10px; }
+  .head h1 { font-size: 22px; }
+  .msgs { padding: 0 16px; } .composer { padding: 10px 12px 12px; }
+  .ai p { font-size: 15.5px; }
+  .maker { display: block; overflow: hidden; }
+  .form { padding: 0 16px 14px; } .form .end { margin-top: 0; }
+  .results { padding: 6px 16px; } .grid { grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .frames { grid-template-columns: repeat(4, 1fr); } .frames > :nth-child(n+5) { display: none; }
+  .hide-s { display: none !important; }
+  .tabbar { display: grid; grid-template-columns: repeat(5, 1fr); position: fixed; left: 0; right: 0; bottom: 0; height: 62px; padding-bottom: 8px; background: rgba(13,13,15,.92); backdrop-filter: blur(20px); border-top: 1px solid var(--line-soft); z-index: 5; }
+  .tabbar a { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; font-size: 10.5px; color: var(--text-3); text-decoration: none; }
+  .tabbar a.on { color: var(--text); }
+  body.sheet-open .sheet { display: block; position: fixed; inset: 0; z-index: 9; background: rgba(0,0,0,.55); }
+  .sheet .in { position: absolute; left: 0; right: 0; bottom: 0; background: var(--surface); border-radius: 22px 22px 0 0; padding: 10px 16px 34px; display: flex; flex-direction: column; gap: 10px; }
+  .sheet .grab { width: 36px; height: 4px; border-radius: 2px; background: var(--line); margin: 0 auto 6px; }
+  .sheet h2 { font-size: 12px; color: var(--text-3); font-weight: 600; margin: 6px 2px 0; }
+  .sheet .card { background: var(--raised); }
+}
+
+/* screenshot board */
+body.board { overflow: auto; display: flex; gap: 44px; justify-content: center; align-items: center; background: #050506; }
+body.board iframe { width: 390px; height: 844px; border: 1px solid #2a2a30; border-radius: 44px; background: var(--bg); flex: none; }
+</style>
+</head>
+<body data-view="write">
+<div class="app">
+
+  <nav class="rail">
+    <div class="logo"><i></i></div>
+    <a href="#write" data-nav="write"><svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/></svg>写作</a>
+    <a href="#image" data-nav="image"><svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><circle cx="9" cy="10" r="1.6"/><path d="M4 17l5-4.5 4 3.5 3-2.5 4 3.5"/></svg>图片</a>
+    <a href="#video" data-nav="video"><svg viewBox="0 0 24 24"><rect x="3.5" y="5.5" width="17" height="13" rx="3"/><path d="M10.5 9.5v5l4-2.5-4-2.5z"/></svg>视频</a>
+    <a href="#library" data-nav="library"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1.8"/><rect x="13" y="4" width="7" height="7" rx="1.8"/><rect x="4" y="13" width="7" height="7" rx="1.8"/><rect x="13" y="13" width="7" height="7" rx="1.8"/></svg>图库</a>
+    <a href="#publish" data-nav="publish"><svg viewBox="0 0 24 24"><path d="M21 3L10 14"/><path d="M21 3l-7 18-4-7-7-4 18-7z"/></svg>发布</a>
+    <div class="grow"></div>
+    <a href="#" title="模糊缩略图"><svg viewBox="0 0 24 24"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg>模糊</a>
+    <a href="#settings" data-nav="settings"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>设置</a>
+    <a href="#" title="锁定"><svg viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9.5" rx="2.5"/><path d="M8.5 10.5V8a3.5 3.5 0 017 0v2.5"/></svg>锁定</a>
+  </nav>
+
+  <main>
+    <!-- ───────── 写作 ───────── -->
+    <section class="view cols" id="v-write">
+      <div class="page">
+        <div class="head"><h1>写作</h1><span class="sub">Rocinante-X 12B</span><span class="sp"></span>
+          <button class="status" data-sheet><span class="dot"></span><span class="st-idle">文字模型已加载</span><span class="st-busy" hidden>出图 4/9 · 剩 1:28</span></button></div>
+        <div class="body"><div class="write">
+          <div class="sessions">
+            <div class="s on">雨夜咖啡馆 <small>刚刚</small></div>
+            <div class="s">海边小镇的夏天 <small>昨天</small></div>
+            <div class="s">提示词草稿 <small>周三</small></div>
+            <div class="s" style="color:var(--text-3)">＋ 新会话</div>
+          </div>
+          <div class="thread">
+            <div class="msgs">
+              <div class="me hide-s"><p>写一段故事开场：雨夜咖啡馆，两个陌生人相遇。</p></div>
+              <div class="ai">
+                <p>雨是从傍晚开始下的。街角那家咖啡馆的玻璃上蒙着一层雾气，霓虹灯的颜色被雨水拉成长长的一道。</p>
+                <p>她推门进来的时候，风铃响了一声。店里只剩靠窗的那张桌子还空着半边，对面坐着一个正在看书的男人。她犹豫了一下，还是走了过去。</p>
+                <p>“这里有人吗？”他抬起头，把书往自己这边挪了挪：“现在有了。”</p>
+                <div class="acts"><span>复制</span><span>重写</span><span>续写</span><b><svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M4 17l5-4.5 4 3.5 3-2.5 4 3.5"/></svg>画成图</b></div>
+              </div>
+              <div class="me"><p>继续，写她坐下之后。</p></div>
+              <div class="ai streaming"><p style="margin:0">她把湿了的伞靠在桌脚，雨水顺着伞尖在木地板上聚成一小摊。<span class="st-idle"><span class="caret"></span></span></p></div>
+            </div>
+            <div class="composer">
+              <div class="wait"><span class="dot"></span><span>出图还要约 1 分 28 秒，这条回复排在它后面。</span><span class="sp"></span><u>取消出图</u></div>
+              <div class="box">
+                <div class="ta">接着写…</div>
+                <div class="ft"><span class="chip">设定 · 小说</span><span class="chip hide-s">只用中文 ✓</span><span class="sp"></span><span class="where">本机</span>
+                  <button class="send"><svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button></div>
+              </div>
+            </div>
+          </div>
+        </div></div>
+      </div>
+      <aside class="side">
+        <h2>本机</h2>
+        <div class="card"><div class="t"><span class="dot"></span>文字模型已加载</div><div class="d">Rocinante-X 12B · 空闲 5 分钟后自动卸载</div></div>
+        <h2>云端</h2>
+        <div class="card"><div class="t"><span class="dot cloud"></span>Venice</div><div class="d">本月 $3.20 / 预算 $20.00</div></div>
+        <h2>任务</h2>
+        <div><div class="job"><div class="th" style="background:var(--raised)"></div><div><div class="t">回复中 · 雨夜咖啡馆</div><div class="d">本机 · 14 字/秒</div></div><span class="x">停止</span></div>
+          <div class="job"><div class="th ph p3"></div><div><div class="t">图片 · 832×1216</div><div class="d">完成 · 2 分 58 秒</div></div></div>
+          <div class="job"><div class="th ph p4"></div><div><div class="t">视频 · 5 秒 · 768P</div><div class="d">完成 · $0.24</div></div></div></div>
+      </aside>
+    </section>
+
+    <!-- ───────── 图片 ───────── -->
+    <section class="view cols" id="v-image">
+      <div class="page">
+        <div class="head"><h1>图片</h1><span class="sub">CyberRealistic Z-Image Turbo v4</span><span class="sp"></span>
+          <button class="status" data-sheet><span class="dot"></span>出图 4/9 · 剩 1:28</button></div>
+        <div class="body"><div class="maker">
+          <div class="form">
+            <div class="label">画面描述（英文）</div>
+            <div class="field mono">an adult woman, 30 years old, sitting by a cafe window on a rainy night, warm tungsten light, neon reflections on wet glass, shallow depth of field, 35mm film photo</div>
+            <div class="row hide-s" style="margin-top:8px"><div class="field" style="flex:1;padding:8px 12px;color:var(--text-3);font-size:13px">用中文说想要的画面…</div><button class="btn"><span class="dot"></span>写成提示词</button></div>
+            <div class="label">尺寸</div>
+            <div class="row"><span class="chip on">竖 <small>832×1216</small></span><span class="chip">方 <small>1024²</small></span><span class="chip">横 <small>1216×832</small></span><span class="chip">草稿 <small>约 75 秒</small></span></div>
+            <div class="label hide-s">张数<span class="sp"></span><span style="color:var(--text-2)">高级 · 9 步 · 随机种子 ›</span></div>
+            <div class="row hide-s"><span class="chip">1</span><span class="chip on">2</span><span class="chip">3</span><span class="chip">4</span></div>
+            <div class="end">
+              <button class="btn go"><span class="dot"></span>出图 <span>· 2 张约 6 分钟</span></button>
+              <p class="note hide-s" style="margin-top:10px">出图在本机完成，不联网。出图期间文字模型会卸载，对话回复排在后面。</p>
+            </div>
+          </div>
+          <div class="results"><div class="grid">
+            <div class="tile run"><svg class="ring" viewBox="0 0 50 50"><circle class="bg" cx="25" cy="25" r="22"/><circle class="fg" cx="25" cy="25" r="22"/></svg><b>第 4 / 9 步</b>剩 1 分 28 秒<u>取消</u></div>
+            <div class="tile run"><b style="font-weight:500;color:var(--text-2)">排队中</b>第 2 张 · 约 3 分钟后开始<u>取消</u></div>
+            <div class="tile ph media p1"><div class="over"><b><svg viewBox="0 0 24 24"><path d="M9 7v10l8-5-8-5z"/></svg>让它动起来<i>♡　⋯</i></b><span>再来一张 · 复用参数</span></div></div>
+            <div class="tile ph media p3"><div class="cap"><span>832×1216</span><span>2:58</span></div></div>
+            <div class="tile ph media p2 hide-s"><div class="cap"><span>832×1216</span><span>3:02</span></div></div>
+            <div class="tile ph media p5 hide-s"><div class="cap"><span>512×768</span><span>1:14</span></div></div>
+            <div class="tile ph media p4 hide-s"><div class="cap"><span>832×1216</span><span>2:55</span></div></div>
+            <div class="tile ph media p6 hide-s"><div class="cap"><span>832×1216</span><span>2:59</span></div></div>
+          </div></div>
+        </div></div>
+      </div>
+      <aside class="side">
+        <h2>本机</h2>
+        <div class="card"><div class="t"><span class="dot"></span>出图中 · 第 4 / 9 步</div><div class="d">832×1216 · 已 1:22 · 剩 1:28</div><div class="bar"><i style="width:44%"></i></div></div>
+        <h2>云端</h2>
+        <div class="card"><div class="t"><span class="dot cloud"></span>Venice</div><div class="d">本月 $3.20 / 预算 $20.00</div></div>
+        <h2>任务</h2>
+        <div><div class="job"><div class="th" style="background:var(--raised)"></div><div><div class="t">图片 · 第 2 张</div><div class="d">排队 · 约 3 分钟后开始</div></div><span class="x">取消</span></div>
+          <div class="job"><div class="th" style="background:var(--raised)"></div><div><div class="t">回复 · 雨夜咖啡馆</div><div class="d">排队 · 出图后回复</div></div><span class="x">取消</span></div>
+          <div class="job"><div class="th ph p1"></div><div><div class="t">图片 · 832×1216</div><div class="d">完成 · 2 分 58 秒</div></div></div></div>
+      </aside>
+    </section>
+
+    <!-- ───────── 视频 ───────── -->
+    <section class="view cols" id="v-video">
+      <div class="page">
+        <div class="head"><h1>视频</h1><span class="sub">Venice API</span><span class="sp"></span>
+          <button class="status haskey" data-sheet><span class="dot cloud"></span>视频生成中 · 0:53</button><button class="status setup" data-sheet><span class="dot" style="background:var(--text-3)"></span>空闲</button></div>
+        <div class="body"><div class="maker">
+          <div class="form">
+            <div class="label">首帧（来自图库）</div>
+            <div class="frames"><div class="tile ph media p1 sel"></div><div class="tile ph media p3"></div><div class="tile ph media p2"></div><div class="tile ph media p4"></div><div class="none">不用<br>首帧</div></div>
+            <div class="label">动作描述（英文）<span class="sp"></span><span style="color:var(--text-2)" class="hide-s"><span class="dot" style="margin-right:6px"></span>让 Rocinante 写</span></div>
+            <div class="field mono">she slowly turns her head toward the window, rain streaks down the glass, the camera pushes in gently</div>
+            <div class="haskey">
+              <div class="label">模型</div>
+              <div class="field select" style="padding:9px 12px"><span style="white-space:nowrap">H3 Max Turbo</span><span class="sp"></span><span class="tag">成人内容可用</span><span class="tag hide-s">不留存</span><span style="color:var(--text-3)">⌄</span></div>
+              <div class="row" style="margin-top:12px"><span class="chip on">5 秒</span><span class="chip">10 秒</span><span class="chip hide-s">15 秒</span></div>
+              <div class="row" style="margin-top:8px"><span class="chip hide-s">480P</span><span class="chip on">768P</span><span class="chip">1080P</span></div>
+            </div>
+            <div class="end">
+              <div class="haskey">
+                <div class="out hide-s"><span class="dot cloud"></span><span>这一步会离开本机：首帧图片和动作描述会发给 Venice，所选模型不留存内容。文字和图片始终在本机生成。</span></div>
+                <div class="price"><span>本次 <b>$0.24</b></span><span>本月 $3.20 / 预算 $20.00</span></div>
+                <button class="btn go"><span class="dot cloud"></span>生成视频 <span>· 云端 · $0.24</span></button>
+              </div>
+              <div class="setup card">
+                <div class="t"><span class="dot cloud"></span>视频要用 Venice 的 API，还没有填 key</div>
+                <ol><li>在 venice.ai 注册并充值（最低 $5）</li><li>在 Settings → API 新建一个 key</li><li>粘贴到这里，只保存在这台 Mac 上</li></ol>
+                <div class="row"><div class="field" style="flex:1;padding:8px 12px;color:var(--text-3);font-size:13px">粘贴 API key</div><button class="btn">保存并测试</button></div>
+                <p class="note" style="margin-top:10px">写作和图片不需要它，照常可用。</p>
+              </div>
+            </div>
+          </div>
+          <div class="results"><p class="note setup" style="padding:120px 0;text-align:center">做好的视频会出现在这里，也会存进图库。</p><div class="grid">
+            <div class="tile run haskey"><svg class="ring cloud" viewBox="0 0 50 50"><circle class="bg" cx="25" cy="25" r="22"/><circle class="fg" cx="25" cy="25" r="22"/></svg><b>生成中 · 0:53</b>通常 2 分 25 秒<u>关掉页面也会继续</u></div>
+            <div class="tile ph media p4 haskey"><div class="play"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div><div class="cap"><span>5 秒 · 768P</span><span>$0.24</span></div></div>
+            <div class="tile ph media p2 haskey hide-s"><div class="play"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div><div class="cap"><span>10 秒 · 768P</span><span>$0.48</span></div></div>
+            <div class="tile ph media p5 haskey hide-s"><div class="play"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div><div class="cap"><span>5 秒 · 768P</span><span>$0.24</span></div></div>
+          </div></div>
+        </div></div>
+      </div>
+      <aside class="side">
+        <h2>本机</h2>
+        <div class="card"><div class="t"><span class="dot" style="background:var(--text-3)"></span>空闲</div><div class="d">没有加载模型</div></div>
+        <h2>云端</h2>
+        <div class="card haskey"><div class="t"><span class="dot cloud"></span>Venice · 生成中</div><div class="d">已 0:53 · 通常 2:25 · 本月 $3.20 / $20.00</div><div class="bar cloud"><i style="width:36%"></i></div></div>
+        <div class="card setup"><div class="t"><span class="dot" style="background:var(--text-3)"></span>Venice · 未配置</div><div class="d">填入 API key 后可用</div></div>
+        <h2>任务</h2>
+        <div><div class="job haskey"><div class="th ph p1"></div><div><div class="t">视频 · 5 秒 · 768P</div><div class="d">云端 · 生成中 · $0.24</div></div></div>
+          <div class="job"><div class="th ph p1"></div><div><div class="t">图片 · 832×1216</div><div class="d">完成 · 2 分 58 秒</div></div></div>
+          <div class="job"><div class="th ph p3"></div><div><div class="t">图片 · 832×1216</div><div class="d">完成 · 3 分 02 秒</div></div></div></div>
+      </aside>
+    </section>
+
+    <!-- ───────── 图库 ───────── -->
+    <section class="view" id="v-library" style="grid-template-columns:minmax(0,1fr) 340px">
+      <div class="page">
+        <div class="head"><h1>图库</h1><span class="sub">只存在这台 Mac 上</span><span class="sp"></span><button class="status" data-sheet><span class="dot" style="background:var(--text-3)"></span>空闲</button></div>
+        <div class="body"><div class="lib">
+          <div class="row"><span class="chip on">全部 <small>128</small></span><span class="chip">图片 <small>96</small></span><span class="chip">视频 <small>32</small></span><span class="chip">♡ 收藏</span><span style="flex:1"></span><span class="chip hide-s">选择</span></div>
+          <div class="grid">
+            <div class="tile ph media p1"></div>
+            <div class="tile ph media p4 sel"><div class="play"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div><div class="cap"><span>5 秒</span><span></span></div></div>
+            <div class="tile ph media p3"></div><div class="tile ph media p2"></div>
+            <div class="tile ph media p5"><div class="play"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div><div class="cap"><span>10 秒</span><span></span></div></div>
+            <div class="tile ph media p6"></div><div class="tile ph media p2"></div><div class="tile ph media p1"></div><div class="tile ph media p3"></div>
+            <div class="tile ph media p4"></div><div class="tile ph media p5"></div><div class="tile ph media p6"></div>
+          </div>
+        </div></div>
+      </div>
+      <aside class="detail">
+        <div class="tile ph media p4 big"><div class="play"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div></div>
+        <div class="row" style="margin:14px 0 4px"><button class="btn">下载</button><button class="btn">♡ 收藏</button><button class="btn">再做一段</button><button class="btn" style="color:var(--danger);margin-left:auto">删除</button></div>
+        <div class="label">来源</div>
+        <div class="chain">
+          <div class="n"><span class="k">文字</span>会话「雨夜咖啡馆」第 2 段</div>
+          <div class="n"><span class="k">图片</span><div class="th ph p4" style="width:26px;height:26px;border-radius:6px"></div>832×1216 · 种子 418205</div>
+          <div class="n cur"><span class="k">视频</span>5 秒 · 768P · H3 Max Turbo</div>
+        </div>
+        <div class="label">信息</div>
+        <dl class="kv"><dt>动作</dt><dd>she slowly turns her head toward the window…</dd><dt>花费</dt><dd>$0.24 · Venice</dd><dt>时间</dt><dd>今天 21:14 · 用时 2 分 31 秒</dd></dl>
+      </aside>
+    </section>
+
+    <!-- ───────── 发布 ───────── -->
+    <section class="view cols" id="v-publish">
+      <div class="page">
+        <div class="head"><h1>发布</h1><span class="sub">排期 · 手动发布</span><span class="sp"></span><span class="quiet hide-s"><span><b>3</b> 条已排期</span><span><b>5</b> 条草稿</span><span><b>12</b> 个素材还没用</span></span>
+          <button class="status" data-sheet><span class="dot" style="background:var(--text)"></span>有 1 条该发了</button></div>
+        <div class="body"><div class="pub">
+          <div class="plist">
+            <div class="week"><div class="has">一<b>14</b><i></i></div><div class="today has">二<b>15</b><i></i></div><div>三<b>16</b><i></i></div><div class="has">四<b>17</b><i></i></div><div>五<b>18</b><i></i></div><div class="has">六<b>19</b><i></i></div><div>日<b>20</b><i></i></div></div>
+            <button class="btn" style="width:100%;justify-content:center">＋ 新帖子</button>
+            <div class="grp"><span>已排期 · 3</span></div>
+            <div class="prow on"><div class="th ph p1"></div><div><div class="t">雨夜的咖啡馆，靠窗的位置留给你</div><div class="d"><span class="due">今天 21:00 · 该发了</span> · 付费 $8</div></div></div>
+            <div class="prow"><div class="th ph p3"></div><div><div class="t">周四的早晨，茶刚泡好</div><div class="d">周四 09:00 · 免费</div></div></div>
+            <div class="prow"><div class="th ph p4"></div><div><div class="t">周末的一段小视频</div><div class="d">周六 20:30 · 群发 $12</div></div></div>
+            <div class="grp"><span>草稿 · 5</span></div>
+            <div class="prow"><div class="th ph p2"></div><div><div class="t">海边小镇，第一组</div><div class="d">3 个素材 · 还没写文案</div></div></div>
+            <div class="prow"><div class="th ph p5"></div><div><div class="t">（没有文案）</div><div class="d">1 个素材</div></div></div>
+            <div class="grp"><span>已发布 · 12</span><span>展开 ›</span></div>
+          </div>
+          <div class="ped">
+            <div class="label">素材（按这个顺序发）</div>
+            <div class="pmedia"><div class="tile ph media p1"><span class="n">1</span></div><div class="tile ph media p3"><span class="n">2</span></div><div class="tile ph media p4"><span class="n">3</span><div class="play"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div></div><div class="add">＋ 从图库<br>添加</div></div>
+            <div class="label">文案<span class="sp"></span><span style="color:var(--text-2)"><span class="dot" style="margin-right:6px"></span>让 Rocinante 写</span></div>
+            <div class="field" style="min-height:84px;font-size:14.5px;line-height:1.7">雨夜的咖啡馆，靠窗的位置留给你。新的一组，今晚九点见。</div>
+            <div class="tagrow"><span class="tag">#rainynight</span><span class="tag">#cafe</span><span class="tag lock">#ai · 固定</span><span class="note">AI 生成的内容要在文案里标明，这个标签去不掉。</span></div>
+            <div class="label">类型</div>
+            <div class="row"><span class="chip">免费帖</span><span class="chip on">付费帖</span><span class="chip">群发消息</span><span style="width:8px"></span><span class="chip">价格 <small>$8</small></span></div>
+            <div class="label">计划时间</div>
+            <div class="row"><span class="chip">12 月 15 日 周二</span><span class="chip">21:00</span></div>
+          </div>
+        </div></div>
+      </div>
+      <aside class="side">
+        <h2>发布步骤</h2>
+        <div class="steps">
+          <div class="step done"><span class="k">1</span>下载素材（3 个）<span class="sp"></span><button class="btn">下载</button></div>
+          <div class="step"><span class="k">2</span>复制文案<span class="sp"></span><button class="btn">复制</button></div>
+          <div class="step"><span class="k">3</span>去发布页发出去<span class="sp"></span><button class="btn">打开 ↗</button></div>
+          <div class="step"><span class="k">4</span>标为已发布<span class="sp"></span><button class="btn">完成</button></div>
+        </div>
+        <p class="note" style="margin-top:4px">暗房不连接第三方平台账号，也不替你自动发帖。素材和文案在这里备好，由你手动发出。</p>
+        <h2>这条帖子</h2>
+        <div class="card"><div class="t">2 张图 · 1 段视频</div><div class="d">制作花费 $0.24 · 来自会话「雨夜咖啡馆」</div></div>
+      </aside>
+    </section>
+
+    <!-- ───────── 设置 ───────── -->
+    <section class="view" id="v-settings" style="grid-template-columns:1fr">
+      <div class="page">
+        <div class="head"><h1>设置</h1></div>
+        <div class="body"><div class="set">
+          <div class="label">访问</div>
+          <div class="line"><div>允许局域网访问<small>默认只有这台 Mac 能打开。打开后同一网络的设备凭口令访问，传输不加密。</small></div><span class="sp"></span><span class="sw"></span></div>
+          <div class="line"><div>口令</div><span class="sp"></span><span class="v">未设置 ›</span></div>
+          <div class="line"><div>闲置 30 分钟后锁定</div><span class="sp"></span><span class="sw on"></span></div>
+          <div class="label">视频（云端）</div>
+          <div class="line"><div>Venice API key<small>只保存在这台 Mac 上，页面读不回来</small></div><span class="sp"></span><span class="v">已设置 ····k3Qa ›</span></div>
+          <div class="line"><div>每月预算<small>超过后每次生成都要再确认一次</small></div><span class="sp"></span><span class="v">$20.00 ›</span></div>
+          <div class="line"><div>默认模型</div><span class="sp"></span><span class="v">MiniMax H3 Max Turbo · 5 秒 · 768P ›</span></div>
+          <div class="label">隐私</div>
+          <div class="line"><div>模糊缩略图<small>悬停或点按才显示</small></div><span class="sp"></span><span class="sw"></span></div>
+          <div class="line"><div>清空会话 / 清空图库</div><span class="sp"></span><span class="v" style="color:var(--danger)">清空… ›</span></div>
+        </div></div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="tabbar">
+    <a href="#write" data-nav="write"><svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16v4z"/></svg>写作</a>
+    <a href="#image" data-nav="image"><svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M4 17l5-4.5 4 3.5 3-2.5 4 3.5"/></svg>图片</a>
+    <a href="#video" data-nav="video"><svg viewBox="0 0 24 24"><rect x="3.5" y="5.5" width="17" height="13" rx="3"/><path d="M10.5 9.5v5l4-2.5-4-2.5z"/></svg>视频</a>
+    <a href="#library" data-nav="library"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1.8"/><rect x="13" y="4" width="7" height="7" rx="1.8"/><rect x="4" y="13" width="7" height="7" rx="1.8"/><rect x="13" y="13" width="7" height="7" rx="1.8"/></svg>图库</a>
+    <a href="#publish" data-nav="publish"><svg viewBox="0 0 24 24"><path d="M21 3L10 14"/><path d="M21 3l-7 18-4-7-7-4 18-7z"/></svg>发布</a>
+  </nav>
+
+  <div class="sheet"><div class="in">
+    <div class="grab"></div>
+    <h2>本机</h2>
+    <div class="card"><div class="t"><span class="dot"></span>出图中 · 第 4 / 9 步</div><div class="d">832×1216 · 已 1:22 · 剩 1:28</div><div class="bar"><i style="width:44%"></i></div></div>
+    <h2>云端</h2>
+    <div class="card"><div class="t"><span class="dot cloud"></span>Venice · 生成中</div><div class="d">已 0:53 · 通常 2:25 · 本月 $3.20 / $20.00</div><div class="bar cloud"><i style="width:36%"></i></div></div>
+    <h2>任务</h2>
+    <div><div class="job"><div class="th" style="background:var(--hover)"></div><div><div class="t">图片 · 第 2 张</div><div class="d">排队 · 约 3 分钟后开始</div></div><span class="x">取消</span></div>
+      <div class="job"><div class="th ph p1"></div><div><div class="t">图片 · 832×1216</div><div class="d">完成 · 2 分 58 秒</div></div></div></div>
+  </div></div>
+</div>
+
+<script>
+const q = new URLSearchParams(location.search);
+if (q.get('board') === 'phones') {
+  document.body.className = 'board';
+  document.body.innerHTML = ['?state=busy#write', '?x=1#image', '?sheet=queue#video']
+    .map(s => `<iframe src="index.html${s}"></iframe>`).join('');
+} else {
+  const show = () => {
+    const v = (location.hash || '#write').slice(1);
+    document.body.dataset.view = v;
+    document.querySelectorAll('[data-nav]').forEach(a => a.classList.toggle('on', a.dataset.nav === v));
+  };
+  addEventListener('hashchange', show); show();
+  const state = q.get('state');
+  document.body.classList.toggle('busy', state === 'busy');
+  document.body.classList.toggle('nokey', state === 'nokey');
+  document.body.classList.toggle('sheet-open', q.get('sheet') === 'queue');
+  if (state === 'busy') document.querySelectorAll('#v-write .st-idle, #v-write .st-busy').forEach(e => e.hidden = e.classList.contains('st-idle'));
+  document.querySelectorAll('[data-sheet]').forEach(b => b.onclick = () => document.body.classList.toggle('sheet-open'));
+}
+</script>
+</body>
+</html>

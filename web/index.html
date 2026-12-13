@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<title>暗房</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/styles.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body data-view="write">
+<div class="app" id="app">
+  <nav class="rail" id="rail"></nav>
+  <main>
+    <section class="view cols" id="v-write"></section>
+    <section class="view cols" id="v-image"></section>
+    <section class="view cols" id="v-video"></section>
+    <section class="view lib-view" id="v-library"></section>
+    <section class="view cols" id="v-publish"></section>
+    <section class="view" id="v-settings"></section>
+  </main>
+  <nav class="tabbar" id="tabbar"></nav>
+  <div class="sheet" id="sheet"><div class="in" id="sheet-in"></div></div>
+</div>
+<div id="overlays"></div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<noscript>暗房需要 JavaScript。</noscript>
+</body>
+</html>
