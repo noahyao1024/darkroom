@@ -293,6 +293,7 @@ POST /video/retrieve { "queue_id": "...", "model": "...", "delete_media_on_compl
 - 「锁定」：让所有设备的会话立刻失效，下一次访问都要重新输入口令。
 - key 永远不出现在任何响应和日志里，接口只返回 `{set: true, tail: "k3Qa"}`。
 - 经同一台机器上的反向代理从公网访问，见 §14 的「公网模式」：设了 `DARKROOM_PUBLIC_URL` 之后，上面的局域网和 Host 规则换成 §14.2 那一套。
+- 公网模式下可以把登录交给 Cloudflare Access（`DARKROOM_AUTH=cloudflare-access`），口令体系整个停用，见 §14.8。
 
 ## 9. 技术选型
 
@@ -425,7 +426,7 @@ post_assets(post_id, asset_id, position)
 
 ## 14. 公网模式、远程模型、worker 和配对码
 
-让暗房从公网经 HTTPS 打开，后台和数据放在一台常开的机器上，文字和图片仍由另一台机器（下称「模型机」）的本地模型生成。四块各自独立：不设对应的环境变量，行为和前面 1–13 节完全一样。
+让暗房从公网经 HTTPS 打开，后台和数据放在一台常开的机器上，文字和图片仍由另一台机器（下称「模型机」）的本地模型生成。几块各自独立：不设对应的环境变量，行为和前面 1–13 节完全一样。公网模式下还可以改用 Cloudflare Access 登录，见 §14.8。
 
 ### 14.1 架构
 
@@ -563,3 +564,55 @@ flowchart LR
 自动（`npm test`，真实 HTTP 服务，对端回环、带 `Host` 和 `X-Forwarded-*` 模拟代理）：§14.2 的每一条；配对码的窗口、限速和数量上限、过期、只发一次、确认后不再接受请求；远程出图和文字的进度、完成、各错误码和取消（假的 OpenAI 兼容网关）；worker 的文字透传和中止、锁的顺序、`SIGTERM`/`SIGKILL` 和清理、红线、`/v1/models` 的合并和不进锁、本机防护、日志不含内容。
 
 手动：起一个公网模式实例，前面放一个模拟代理的本机反代，接上 worker 和假 mflux 或真模型，跑通登录、配对码、远程出图和取消。
+
+### 14.8 Cloudflare Access 登录模式
+
+设了 `DARKROOM_AUTH=cloudflare-access`，登录交给前面的 Cloudflare Access（例如只开 Google 登录、只放行主人的邮箱），暗房在源站逐个请求校验 Access 签发的 JWT，口令体系整个停用。只能和公网模式一起用。
+
+| 变量 | 作用 |
+|---|---|
+| `DARKROOM_AUTH` | `cloudflare-access`。不设就是口令模式，行为和前面完全一样 |
+| `DARKROOM_CF_ACCESS_TEAM_DOMAIN` | 必填，`https://<team>.cloudflareaccess.com` |
+| `DARKROOM_CF_ACCESS_AUD` | 必填，Access 应用的 AUD 标签 |
+| `DARKROOM_OWNER_EMAILS` | 必填，能进来的邮箱，逗号分隔，不分大小写 |
+| `DARKROOM_CF_ACCESS_SERVICE_TOKEN_IDS` | 可选，允许的 service token（JWT 里的 `common_name`，即它的 Client ID），逗号分隔，默认空。给自动化验收用 |
+| `DARKROOM_CF_ACCESS_CERTS_URL` | 公钥地址，默认 `<team>/cdn-cgi/access/certs`。只给测试和开发指向本机的假服务（`http` 只允许回环地址） |
+
+没设 `DARKROOM_PUBLIC_URL`、缺任何一个必填项、`DARKROOM_AUTH` 是别的值，都拒绝启动。
+
+**校验**（`server/access.mjs`），每个请求都做，本机回环请求也一样：
+
+1. 只认 `Cf-Access-Jwt-Assertion` 请求头，不认 `CF_Authorization` cookie。
+2. `alg` 只能是 `RS256`，`none`、`HS*` 和其他一律拒绝；带 `crit` 也拒绝。按 `kid` 在团队 JWKS 里找公钥，只用至少 2048 位、用于签名的 RSA 公钥。
+3. JWKS 缓存在内存里。遇到不认识的 `kid` 才重新拉，每 60 秒最多拉一次，超时 5 秒，同时到达的请求共用一次拉取。拉到的新集合整体替换旧的，Access 撤下的公钥随之失效。拉不到时照常用缓存；拉不到又没有缓存，返回 503 `{"error":"access_unavailable"}`。
+4. claims：`iss` 等于团队域名；`aud` 包含配置的 AUD；必须有 `exp` 和 `iat`，`exp`、`nbf`、`iat` 允许 60 秒时钟偏差；`type` 是 `app`。
+5. 身份：带 `email` 的，转小写后要在 `DARKROOM_OWNER_EMAILS` 里；不带 `email` 的是 service token，`common_name` 要在白名单里。
+6. 任何一项不通过，都是 403 和同一个正文 `{"error":"access_denied"}`，不论路径是否存在。日志只记原因码（`missing`、`malformed`、`alg`、`kid`、`signature`、`iss`、`aud`、`expired`、`not_yet_valid`、`type`、`identity`、`jwks_unavailable`），每个原因码每分钟最多一行并带上次数，不记 token。
+
+请求先按 §14.2 第 1 条分成「本机」和「远程」（都不是仍返回 421），再校验 token，通过了才往下走。这个模式下没有任何绕过 Access 的路径；维护用的脚本（`scripts/reset-password.mjs` 等）直接操作数据库，不经过 HTTP。
+
+**停用的口令体系**：口令登录、`POST /api/auth/login`、首次设置配对（`/api/setup/*` 和 `scripts/setup.mjs`）、`PUT /api/settings/password`、`POST /api/auth/lock` 和闲置锁定。token 通过之后，这些接口返回 404，`/login.html`、`/login.js` 也是 404；没有 token 仍是 403。数据库里以前的口令和会话 cookie 一律不算数。服务端启动时把模式记进数据库（`auth_mode`），`scripts/setup.mjs` 看到环境变量或这条记录就拒绝运行，不依赖运行脚本时有没有带上 env 文件。界面上隐藏口令、闲置锁定和首次设置，「锁定」换成「退出」，指向 `/cdn-cgi/access/logout`。
+
+**改 Venice key 要重新验证**：`PUT` 和 `DELETE /api/settings/venice-key` 要求 token 的 `iat` 在 10 分钟以内，否则返回 403 `reauth_required`；service token 永远返回 403 `owner_only`。不再要当前口令。设置页说明原因，并给一个「重新用 Google 验证」按钮：先走 `/cdn-cgi/access/logout`，再重新打开站点登录，回到设置里改。这样只偷到 Access cookie 的人，过了 10 分钟就换不掉 key。测试 key（`POST /api/settings/venice-key/test`）不受这条限制。
+
+其他：
+
+- `/api/events` 在打开它的 token 到期（加 60 秒偏差）时断开，页面带着新 token 重连。
+- 页面的 API 请求不跟随跳转。Access 会话过期后，Access 的跳转或它自己的页面会让页面显示「Google 登录已过期」和「重新打开」。
+- §14.2 的其余底线全部保留：只监听回环、只信本机代理的转发头、写操作的 `Origin`、`X-Robots-Tag`、`Cache-Control: private, no-store`、不暴露版本号和堆栈。403 和 503 也带全部安全头。§6 的内容红线不动。
+
+**Cloudflare 侧**（示例：`darkroom.example.com`、`<team>`）：在 Zero Trust 里给 `darkroom.example.com` 建一个 self-hosted 应用，登录方式只开 Google，Allow 策略只放行主人的邮箱；要做自动化验收时，再建一个 service token，加一条 Service Auth 策略。把团队域名、应用的 AUD 标签和邮箱写进 env 文件：
+
+```
+DARKROOM_AUTH=cloudflare-access
+DARKROOM_CF_ACCESS_TEAM_DOMAIN=https://<team>.cloudflareaccess.com
+DARKROOM_CF_ACCESS_AUD=<应用的 AUD 标签>
+DARKROOM_OWNER_EMAILS=owner@example.com
+# DARKROOM_CF_ACCESS_SERVICE_TOKEN_IDS=<client-id>.access
+```
+
+然后重启服务。源站的反向代理只接受 Cloudflare 来的连接更好，但不是前提：没有有效 token 的请求就算到了暗房，也只得到 403。
+
+**回滚**：从 env 文件里去掉 `DARKROOM_AUTH` 和 `DARKROOM_CF_ACCESS_*`、`DARKROOM_OWNER_EMAILS`，重启，回到口令模式。以前设的口令还在数据库里。
+
+**验收**（`test/access.test.mjs`，本机生成的 RSA 密钥加一个假的 JWKS 服务）：有效 token 能进；签名错误、不认识的 `kid`、`alg` 为 `none`/`HS256`/其他、过期、`nbf` 或 `iat` 在未来、`iss`/`aud`/`type` 不对、邮箱不在名单里、没带头、只带 cookie，都是同一个 403，并带全部安全头；service token 的白名单；`kid` 轮换触发重新拉取并受频率限制，撤下的公钥失效；JWKS 挂掉时没有缓存是 503、有缓存照常；口令和配对接口 404、本机请求 403、`setup.mjs` 拒绝运行；改 key 的 10 分钟和 service token；事件流随 token 到期断开；缺配置拒绝启动；不设 `DARKROOM_AUTH` 时行为不变。
