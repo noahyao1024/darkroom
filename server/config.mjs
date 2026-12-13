@@ -41,6 +41,11 @@ export function loadConfig(overrides = {}) {
     llmApiMode,
     llmApiKey: e.LLM_API_KEY || e.OPENAI_API_KEY || '',
     defaultTextModel: e.DARKROOM_TEXT_MODEL || 'rocinante-x:12b',
+    // Remote model mode (design §14.3): set, and pictures come from {imageApiUrl}/images/generations.
+    imageApiUrl: (e.DARKROOM_IMAGE_API_URL || '').replace(/\/+$/, ''),
+    imageApiKey: e.DARKROOM_IMAGE_API_KEY || e.LLM_API_KEY || e.OPENAI_API_KEY || '',
+    imageModel: e.DARKROOM_IMAGE_MODEL || 'z-image-turbo',
+    remotePollMs: Number(e.DARKROOM_REMOTE_POLL_MS || 30000),
     mfluxBin: e.MFLUX_BIN || path.join(home, '.local/share/imagegen/.venv/bin/mflux-generate-z-image-turbo'),
     mfluxModel: e.MFLUX_MODEL || 'avlp12/CyberRealistic-Z-Image-Turbo-v4-mflux-4bit',
     mfluxBaseModel: e.MFLUX_BASE_MODEL || 'z-image-turbo',

@@ -87,12 +87,24 @@ export function startsIn(ms) {
 
 export const videoElapsed = (job) => now() - (job.progress?.submitted_at || job.started_at || now());
 
+/** Remote model mode (design §14.3): where text and pictures run, and whether it answers. */
+export const isRemote = () => !!S.state?.local?.remote;
+export const localWord = () => (isRemote() ? '模型机' : '本机');
+export function remoteInfo() {
+  const l = S.state?.local;
+  if (!l?.remote) return null;
+  if (l.text_online && l.image_online) return { text: '模型机 在线', online: true };
+  if (l.text_online || l.image_online) return { text: `模型机 在线 · ${l.text_online ? '图片' : '文字'}不可用`, online: true };
+  return { text: '模型机 离线', online: false };
+}
+
 /** The status pill: first matching row of design §3.1. */
 export function statusInfo() {
   const lr = localRunning();
   if (lr?.kind === 'image') {
     const p = lr.progress || {};
     if (p.phase === 'generating') return { text: `出图 ${p.step}/${p.total} · 剩 ${clock(imageRemaining(lr))}`, dot: 'local' };
+    if (p.phase === 'remote_queued') return { text: '排队中（模型机忙）', dot: 'local' };
     return { text: '正在加载图片模型…', dot: 'local' };
   }
   if (lr && TEXT.has(lr.kind)) {
@@ -107,6 +119,8 @@ export function statusInfo() {
   if (S.state?.local?.text_loaded) return { text: '文字模型已加载', dot: 'local' };
   // 发布 (design §13.3): a white dot, because green and amber only say where something runs.
   if (S.state?.posts?.due) return { text: `有 ${S.state.posts.due} 条该发了`, dot: 'post', view: 'publish' };
+  const r = remoteInfo();
+  if (r) return { text: r.text, dot: r.online ? 'local' : 'idle' };
   return { text: '空闲', dot: 'idle' };
 }
 

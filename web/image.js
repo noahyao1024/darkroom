@@ -1,6 +1,6 @@
 // 图片 (design §3.3): prompt, prompt writer, sizes, count, advanced, results grid.
 import { $, h, raw, api, ICON, ring, about, spoken, clock, jobError, autoGrow } from './util.js';
-import { on, active, recent, localQueue, queueEtas, imageRemaining, imageFraction, startsIn } from './store.js';
+import { on, active, recent, localQueue, queueEtas, imageRemaining, imageFraction, startsIn, isRemote } from './store.js';
 import { toast, openMenu } from './ui.js';
 import { go, takeHandoff } from './nav.js';
 import { createFeed } from './feed.js';
@@ -46,7 +46,7 @@ export function init(section) {
           </div>
           <div class="end">
             <button class="btn go" data-act="go"><span class="dot"></span>出图 <span data-eta></span></button>
-            <p class="note" style="margin-top:10px">出图在本机完成，不联网。出图期间文字模型会卸载，对话回复排在后面。</p>
+            <p class="note" style="margin-top:10px" data-where></p>
           </div>
         </div>
         <div class="results"><div class="grid" data-grid></div><div class="more-sentinel" data-more></div></div>
@@ -71,8 +71,16 @@ export function init(section) {
     autoGrow(prompt, 320);
   });
   on('tick', () => { if (root.offsetParent) renderRunning(); });
-  on('snapshot', () => renderGrid());
+  on('snapshot', () => { renderGrid(); renderWhere(); });
   renderForm();
+  renderWhere();
+}
+
+// Remote model mode (design §14.3): the pictures are made on the model machine, not here.
+function renderWhere() {
+  $('[data-where]', root).textContent = isRemote()
+    ? '出图在你自己的模型机上完成。出图期间那台机器的文字模型会卸载，对话回复排在后面。'
+    : '出图在本机完成，不联网。出图期间文字模型会卸载，对话回复排在后面。';
 }
 
 export async function show() {
@@ -199,7 +207,7 @@ function runTile(j, etas) {
     if (p.phase === 'generating') {
       return h`<div class="tile run" data-job="${j.id}" style="aspect-ratio:${ar}">${raw(ring(imageFraction(j)))}<b>第 ${p.step} / ${p.total} 步</b>剩 ${spoken(imageRemaining(j))}<button data-cancel="${j.id}">取消</button></div>`;
     }
-    return h`<div class="tile run" data-job="${j.id}" style="aspect-ratio:${ar}">${raw(ring(0.25, false, true))}<b>${p.phase === 'unloading' ? '正在卸载文字模型…' : '正在加载图片模型…'}</b>约 ${spoken(imageRemaining(j))}<button data-cancel="${j.id}">取消</button></div>`;
+    return h`<div class="tile run" data-job="${j.id}" style="aspect-ratio:${ar}">${raw(ring(0.25, false, true))}<b>${p.phase === 'remote_queued' ? '排队中（模型机忙）' : p.phase === 'unloading' ? '正在卸载文字模型…' : '正在加载图片模型…'}</b>约 ${spoken(imageRemaining(j))}<button data-cancel="${j.id}">取消</button></div>`;
   }
   const eta = etas.get(j.id) || 0;
   const nth = j.params.count > 1 ? `第 ${j.params.index} 张 · ` : '';
