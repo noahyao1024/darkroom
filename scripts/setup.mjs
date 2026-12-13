@@ -5,6 +5,7 @@
 //   node scripts/setup.mjs confirm 123-456     make that request's password the password
 //   node scripts/setup.mjs close               close the window and drop the pending requests
 // With a private settings file: node --env-file=<file> scripts/setup.mjs …
+// Not available when the server signs people in with Cloudflare Access (DARKROOM_AUTH=cloudflare-access).
 import path from 'node:path';
 import { loadConfig } from '../server/config.mjs';
 import { openDb } from '../server/db.mjs';
@@ -49,8 +50,13 @@ function run(store, [cmd, ...args]) {
 
 const cfg = loadConfig();
 const store = openDb(path.join(cfg.dataDir, 'darkroom.db'));
+// Cloudflare Access mode (design §14.8) has no password and so no first run. The server records its
+// mode in the database, so this holds even when the script runs without the server's settings file.
+const accessMode = !!cfg.access || store.getSetting('auth_mode') === 'cloudflare-access';
 let result;
-try { result = run(store, process.argv.slice(2)); } finally { store.close(); }
+try {
+  result = accessMode ? [1, '暗房用 Cloudflare Access 登录（DARKROOM_AUTH=cloudflare-access）：没有口令，也没有首次设置。'] : run(store, process.argv.slice(2));
+} finally { store.close(); }
 const [code, text] = result;
 (code ? console.error : console.log)(text);
 process.exitCode = code;

@@ -5,6 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { createLimiter } from './limiter.mjs';
+import { createAccessVerifier, HEADER as ACCESS_HEADER } from './access.mjs';
 
 export const COOKIE = 'darkroom_session';
 export const PUBLIC_COOKIE = '__Host-darkroom_session';
@@ -87,10 +88,11 @@ function parseHost(raw) {
 
 /**
  * deps: { store, secrets: { get(), update(patch) }, port(): number, allowedHosts?: string[], trustProxy?: boolean,
- *         publicUrl?: { origin, host, hostname, port } }
+ *         publicUrl?: { origin, host, hostname, port }, access?: config.access (design §14.8) }
  */
-export function createAuth({ store, secrets, port, allowedHosts = [], trustProxy = false, publicUrl = null }) {
+export function createAuth({ store, secrets, port, allowedHosts = [], trustProxy = false, publicUrl = null, access = null }) {
   const pub = publicUrl;
+  const verifier = access ? createAccessVerifier(access) : null;
   const cookieName = pub ? PUBLIC_COOKIE : COOKIE;
   const maxAgeS = pub ? PUBLIC_MAX_AGE_S : SESSION_MAX_AGE_S;
   const limiter = createLimiter();
@@ -195,6 +197,8 @@ export function createAuth({ store, secrets, port, allowedHosts = [], trustProxy
    */
   function authenticate(req) {
     const local = isLocal(req);
+    // Cloudflare Access mode: sessions and the password count for nothing (see checkAccess).
+    if (verifier) return { ok: false, local, status: 403, code: 'access_denied' };
     if (!passwordSet()) {
       if (local) return { ok: true, local };
       return isRemote(req) ? { ok: false, local, status: 403, code: 'setup_required' } : { ok: false, local, status: 401, code: 'login_required' };
@@ -203,9 +207,22 @@ export function createAuth({ store, secrets, port, allowedHosts = [], trustProxy
     return { ok: false, local, status: 401, code: local ? 'locked' : 'login_required' };
   }
 
+  /**
+   * Cloudflare Access mode: the token on this request, checked once per request. Only the header
+   * counts, never the CF_Authorization cookie, and a request from this machine needs one too.
+   */
+  const accessResults = new WeakMap();
+  function checkAccess(req) {
+    if (!accessResults.has(req)) {
+      const raw = req.headers[ACCESS_HEADER];
+      accessResults.set(req, verifier.verify(Array.isArray(raw) ? '' : raw).then((r) => ({ ...r, local: isLocal(req) })));
+    }
+    return accessResults.get(req);
+  }
+
   /** Sign every device out; the next request from anywhere needs the password again. */
   function lock() {
-    if (!passwordSet()) return false;
+    if (verifier || !passwordSet()) return false;
     store.setSetting('auth_epoch', Date.now());
     for (const fn of onLockListeners) fn();
     return true;
@@ -268,17 +285,19 @@ export function createAuth({ store, secrets, port, allowedHosts = [], trustProxy
     for (const fn of onLockListeners) fn();
   }
 
-  // "闲置 30 分钟后锁定"
-  const idleTimer = setInterval(() => {
+  // "闲置 30 分钟后锁定". Not in Cloudflare Access mode: Access owns the session there.
+  const idleTimer = verifier ? null : setInterval(() => {
     if (store.getSetting('idle_lock', true) && passwordSet() && Date.now() - lastActivity > IDLE_MS && store.getSetting('auth_epoch', 0) < lastActivity) lock();
   }, 30_000);
-  idleTimer.unref();
+  idleTimer?.unref();
 
   return {
     checkHost, isAllowedHost, isHttps, isLocal, addressAllowed, authenticate, login, lock, setPassword, issueCookie,
-    passwordSet, confirmPassword, clientIp, isRemote, limiter,
+    passwordSet, confirmPassword, clientIp, isRemote, limiter, checkAccess,
     classify: kindOf,
     publicMode: !!pub,
+    accessMode: !!verifier,
+    freshSignIn: (r) => !!verifier?.fresh(r),
     publicOrigin: pub?.origin || null,
     touch: () => { lastActivity = Date.now(); },
     onLock: (fn) => onLockListeners.add(fn),
