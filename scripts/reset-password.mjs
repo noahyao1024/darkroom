@@ -13,6 +13,11 @@ store.setSetting('setup_open_until', undefined);
 store.deleteAllSetup();
 store.setSetting('lan_access', false);
 store.setSetting('auth_epoch', Date.now());
+const accessMode = !!cfg.access || store.getSetting('auth_mode') === 'cloudflare-access';
 store.close();
-console.log('口令已清除，局域网访问已关闭。在这台 Mac 上打开暗房，重新设一个口令。');
-if (cfg.publicUrl) console.log('公网模式：在这之前所有远程请求都会被拒绝（403）。要从外网设口令，运行 node scripts/setup.mjs open。');
+if (accessMode) {
+  console.log('口令已清除。这台服务器用 Cloudflare Access 登录（DARKROOM_AUTH=cloudflare-access），口令本来就不用；能登录的账号在 DARKROOM_OWNER_EMAILS 里。');
+} else {
+  console.log('口令已清除，局域网访问已关闭。在这台 Mac 上打开暗房，重新设一个口令。');
+  if (cfg.publicUrl) console.log('公网模式：在这之前所有远程请求都会被拒绝（403）。要从外网设口令，运行 node scripts/setup.mjs open。');
+}

@@ -21,8 +21,45 @@ export function parsePublicUrl(raw) {
   return { origin: u.origin, host: u.host.toLowerCase(), hostname: u.hostname.toLowerCase(), port: u.port };
 }
 
+const list = (raw) => String(raw || '').split(',').map((s) => s.trim()).filter(Boolean);
+
+/**
+ * DARKROOM_AUTH=cloudflare-access (design §14.8): Cloudflare Access signs people in, Darkroom checks
+ * its token on every request and the password goes away. Every setting is required; a missing one
+ * stops the server from starting rather than leaving it open.
+ */
+export function parseAccess(e, publicUrl) {
+  const mode = String(e.DARKROOM_AUTH || '').trim();
+  if (!mode) return null;
+  if (mode !== 'cloudflare-access') throw new Error('DARKROOM_AUTH must be cloudflare-access or unset');
+  if (!publicUrl) throw new Error('DARKROOM_AUTH=cloudflare-access needs DARKROOM_PUBLIC_URL');
+  const origin = (name, raw, { loopbackHttp = false } = {}) => {
+    let u;
+    try { u = new URL(String(raw)); } catch { throw new Error(`${name} is not a URL`); }
+    const local = loopbackHttp && u.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname);
+    if (u.protocol !== 'https:' && !local) throw new Error(`${name} must start with https://`);
+    return u;
+  };
+  if (!e.DARKROOM_CF_ACCESS_TEAM_DOMAIN) throw new Error('DARKROOM_CF_ACCESS_TEAM_DOMAIN is required (https://<team>.cloudflareaccess.com)');
+  const team = origin('DARKROOM_CF_ACCESS_TEAM_DOMAIN', e.DARKROOM_CF_ACCESS_TEAM_DOMAIN);
+  if (team.username || team.password || team.search || team.hash || (team.pathname !== '/' && team.pathname !== '')) {
+    throw new Error('DARKROOM_CF_ACCESS_TEAM_DOMAIN must be just https://<team>.cloudflareaccess.com');
+  }
+  const aud = String(e.DARKROOM_CF_ACCESS_AUD || '').trim();
+  if (!aud) throw new Error('DARKROOM_CF_ACCESS_AUD is required (the application\'s AUD tag)');
+  const owners = list(e.DARKROOM_OWNER_EMAILS).map((s) => s.toLowerCase());
+  if (!owners.length) throw new Error('DARKROOM_OWNER_EMAILS is required (comma-separated)');
+  if (owners.some((s) => !/^[^@\s]+@[^@\s]+$/.test(s))) throw new Error('DARKROOM_OWNER_EMAILS must be email addresses');
+  // Where the signing keys come from. Tests and development point it at a fake on loopback.
+  const certsUrl = e.DARKROOM_CF_ACCESS_CERTS_URL
+    ? origin('DARKROOM_CF_ACCESS_CERTS_URL', e.DARKROOM_CF_ACCESS_CERTS_URL, { loopbackHttp: true }).href
+    : `${team.origin}/cdn-cgi/access/certs`;
+  return { mode, teamDomain: team.origin, aud, owners, serviceTokens: list(e.DARKROOM_CF_ACCESS_SERVICE_TOKEN_IDS), certsUrl };
+}
+
 export function loadConfig(overrides = {}) {
   const e = { ...env, ...overrides };
+  const publicUrl = parsePublicUrl(e.DARKROOM_PUBLIC_URL);
   const dataDir = e.DARKROOM_HOME || path.join(home, 'Library/Application Support/Darkroom');
   const rawLlmUrl = (e.OPENAI_BASE_URL || e.OLLAMA_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
   const llmApiMode = e.LLM_API_MODE || (e.OPENAI_BASE_URL || /\/v1$/i.test(rawLlmUrl) ? 'openai' : 'ollama');
@@ -32,7 +69,8 @@ export function loadConfig(overrides = {}) {
     lanHost: e.DARKROOM_LAN_HOST || '0.0.0.0',
     allowedHosts: String(e.DARKROOM_ALLOWED_HOSTS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
     trustProxy: e.DARKROOM_TRUST_PROXY === '1' || e.DARKROOM_TRUST_PROXY === 'true' || e.DARKROOM_TRUST_PROXY === true,
-    publicUrl: parsePublicUrl(e.DARKROOM_PUBLIC_URL),
+    publicUrl,
+    access: parseAccess(e, publicUrl),
     dataDir,
     mediaDir: e.DARKROOM_MEDIA || path.join(home, 'Pictures/Darkroom'),
     // With a redirected data dir, logs follow it so a test run never writes to ~/Library/Logs.

@@ -12,6 +12,7 @@ import { HttpError } from './util.mjs';
 import { log } from './log.mjs';
 import { localHostnames } from './auth.mjs';
 import { windowOpen, claimOpen } from './setup.mjs';
+import { SKEW_S } from './access.mjs';
 
 const WEB_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
 const STATIC_TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -31,6 +32,11 @@ const LOGIN_ROUTES = new Set(['POST /api/auth/login']);
 // The first-run exception (design §14.4): open before a password exists (they check the window
 // themselves), and after that only while a confirmed request waits to be claimed. No data either way.
 const SETUP_ROUTES = new Set(['POST /api/setup/request', 'POST /api/setup/status']);
+// Cloudflare Access mode (design §14.8): one answer for every token that does not pass, whatever the reason.
+const ACCESS_DENIED = [403, { error: 'access_denied' }];
+const ACCESS_UNAVAILABLE = [503, { error: 'access_unavailable' }];
+// The password's own pages, gone in that mode.
+const PASSWORD_FILES = new Set(['/login.html', '/login.js']);
 
 /** Make `fixed` win over any value a later writeHead() passes for the same header. */
 function pinHeaders(res, fixed) {
@@ -91,7 +97,17 @@ export function createServer(app) {
   const statics = staticFiles();
   const sseClients = new Set();
   const pub = app.auth.publicMode;
+  const access = app.auth.accessMode;
   app.auth.onLock(() => { for (const c of sseClients) c.end(); });
+
+  // Why a token was turned away goes to the log as a code, never the token; at most a line a minute per code.
+  const denials = new Map();
+  function logDenied(reason) {
+    const d = denials.get(reason) || { t: 0, n: 0 };
+    d.n += 1;
+    if (Date.now() - d.t >= 60_000) { log('access_denied', { code: reason, count: d.n }); d.t = Date.now(); d.n = 0; }
+    denials.set(reason, d);
+  }
 
   /**
    * Public mode, remote request: before a password exists everything is 403 (design §14.2 row 2);
@@ -113,10 +129,19 @@ export function createServer(app) {
     if (pub) pinHeaders(res, PUBLIC_HEADERS);
     try {
       let remote = false;
+      let granted = null; // Cloudflare Access mode: the checked token
       if (pub) {
         const kind = app.auth.classify(req);
         remote = kind === 'remote';
-        const stop = !kind ? [421, { error: 'misdirected' }] : remote && remoteGate(req, p);
+        let stop = !kind ? [421, { error: 'misdirected' }] : !access && remote && remoteGate(req, p);
+        if (!stop && access) {
+          // Every request, this machine's included: no token that passes, no way in.
+          granted = await app.auth.checkAccess(req);
+          if (!granted.ok) {
+            logDenied(granted.reason);
+            stop = granted.status === 503 ? ACCESS_UNAVAILABLE : ACCESS_DENIED;
+          }
+        }
         if (stop) {
           req.resume(); // answered without reading the body: drain it so the connection stays usable
           return send(res, ...stop);
@@ -128,9 +153,9 @@ export function createServer(app) {
       }
       const local = app.auth.isLocal(req);
 
-      if ((req.method === 'GET' || req.method === 'HEAD') && statics.has(p)) {
+      if ((req.method === 'GET' || req.method === 'HEAD') && statics.has(p) && !(access && PASSWORD_FILES.has(p))) {
         // A remote visitor who is not signed in gets the login page at "/".
-        const file = p === '/' && remote && !app.auth.authenticate(req).ok ? statics.get('/login.html') : statics.get(p);
+        const file = p === '/' && remote && !access && !app.auth.authenticate(req).ok ? statics.get('/login.html') : statics.get(p);
         const type = STATIC_TYPES[path.extname(file)];
         res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': type, 'Cache-Control': 'no-cache' });
         if (req.method === 'HEAD') return res.end();
@@ -147,8 +172,10 @@ export function createServer(app) {
       const writeProblem = checkWrite(req, origin);
       if (writeProblem) return send(res, 403, { error: writeProblem });
 
-      const m = isApi ? matchRoute(req.method, p) : null;
-      const who = app.auth.authenticate(req);
+      let m = isApi ? matchRoute(req.method, p) : null;
+      // The password, its sign-in, first-run pairing and the lock do not exist in Cloudflare Access mode.
+      if (access && m?.opts.password) m = null;
+      const who = granted ? { ok: true, local, access: granted } : app.auth.authenticate(req);
       if (!(m?.opts.public) && !who.ok) {
         if (remote) return send(res, 401, { error: 'login_required' });
         return send(res, who.status, { error: who.code, password_set: app.auth.passwordSet(), local });
@@ -180,7 +207,7 @@ export function createServer(app) {
       const headers = {};
       const after = [];
       const result = await m.handler({
-        app, req, body, params: m.params, query: url.searchParams, local,
+        app, req, body, params: m.params, query: url.searchParams, local, access: granted,
         setHeader: (k, v) => { headers[k] = v; },
         afterResponse: (fn) => after.push(fn),
         emitAsset: (data) => emit('asset', data),
@@ -198,7 +225,7 @@ export function createServer(app) {
     }
   };
 
-  function openStream(req, res) {
+  function openStream(req, res, who) {
     res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
     const write = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
     write('snapshot', {
@@ -211,7 +238,10 @@ export function createServer(app) {
     const ping = setInterval(() => res.write(': ping\n\n'), 25000);
     const client = { end: () => res.end() };
     sseClients.add(client);
-    req.on('close', () => { clearInterval(ping); bus.off('event', onEvent); sseClients.delete(client); });
+    // Cloudflare Access mode: the stream ends with the token it was opened with; the page reconnects with a new one.
+    const expiry = who?.access ? setTimeout(() => res.end(), Math.min(Math.max(0, (who.access.exp + SKEW_S) * 1000 - Date.now()), 2 ** 31 - 1)) : null;
+    expiry?.unref();
+    req.on('close', () => { clearInterval(ping); clearTimeout(expiry); bus.off('event', onEvent); sseClients.delete(client); });
   }
 
   const server = http.createServer(handler);

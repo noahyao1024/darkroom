@@ -56,7 +56,9 @@ export function createApp(cfg) {
     ? new Ollama(cfg.imageApiUrl, { apiKey: cfg.imageApiKey, mode: 'openai', remote }) : null;
   const provider = createProvider({ baseUrl: cfg.veniceUrl, getKey: () => secrets.veniceKey() });
   let listenPort = cfg.port;
-  const auth = createAuth({ store, secrets, port: () => listenPort, allowedHosts: cfg.allowedHosts, trustProxy: cfg.trustProxy, publicUrl: cfg.publicUrl });
+  const auth = createAuth({ store, secrets, port: () => listenPort, allowedHosts: cfg.allowedHosts, trustProxy: cfg.trustProxy, publicUrl: cfg.publicUrl, access: cfg.access });
+  // scripts/setup.mjs reads this to refuse when the server signs people in with Cloudflare Access.
+  store.setSetting('auth_mode', auth.accessMode ? 'cloudflare-access' : undefined);
 
   const defaults = { ...DEFAULT_SETTINGS, text_model: cfg.defaultTextModel || DEFAULT_TEXT_MODEL };
   const settings = () => {
@@ -127,7 +129,7 @@ export function createApp(cfg) {
         spent_month: store.monthSpend(monthStart()),
         budget: Number(s.budget_usd),
       },
-      auth: { password_set: auth.passwordSet(), lan_access: !!s.lan_access && !auth.publicMode, public_mode: auth.publicMode },
+      auth: { password_set: auth.passwordSet(), lan_access: !!s.lan_access && !auth.publicMode, public_mode: auth.publicMode, mode: auth.accessMode ? 'cloudflare-access' : 'password' },
       posts: { ...store.postCounts(), unused_assets: store.assetCounts().unused || 0 },
       now: Date.now(),
     };

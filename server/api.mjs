@@ -47,8 +47,15 @@ const authError = (r) => new HttpError(r.status, r.code,
 /**
  * Who may change the password or the key. Outside public mode: this Mac only. In public mode:
  * anyone signed in, local or remote, who types the current password again (design §14.2 row 6).
+ * Cloudflare Access mode: an owner who signed in with Google in the last ten minutes; never a
+ * service token. A stolen Access cookie goes stale before it can swap the key (design §14.8).
  */
 function mayChangeSecrets(app, ctx, body) {
+  if (app.auth.accessMode) {
+    need(ctx.access?.identity?.kind === 'user', 'owner_only', '只有用 Google 登录的主人才能改 key。', 403);
+    need(app.auth.freshSignIn(ctx.access), 'reauth_required', '改 key 前要重新用 Google 验证：上一次验证已经超过 10 分钟。', 403);
+    return;
+  }
   if (!app.auth.publicMode) return localOnly(ctx);
   if (!app.auth.passwordSet()) return;
   const r = app.auth.confirmPassword(ctx.req, body.current_password);
@@ -537,6 +544,7 @@ route('GET', '/api/posts/:id/export', ({ app, params }) => {
 
 // ── settings ────────────────────────────────────────────────────────────
 function settingsView(app, ctx) {
+  const id = ctx.access?.identity;
   return {
     settings: app.settings(),
     venice_key: app.secrets.keyStatus(),
@@ -544,6 +552,8 @@ function settingsView(app, ctx) {
     local: ctx.local,
     lan_url: `http://${app.lanName()}:${app.cfg.port}`,
     public_mode: app.auth.publicMode,
+    auth_mode: app.auth.accessMode ? 'cloudflare-access' : 'password',
+    ...(app.auth.accessMode ? { access: { email: id?.email || null, service: id?.kind === 'service', fresh: app.auth.freshSignIn(ctx.access) } } : {}),
   };
 }
 
@@ -559,7 +569,7 @@ route('PUT', '/api/settings', async ({ app, body, ...ctx }) => {
     set('lan_access', !!body.lan_access);
     ctx.afterResponse(() => app.relisten());
   }
-  if ('idle_lock' in body) set('idle_lock', !!body.idle_lock);
+  if ('idle_lock' in body && !app.auth.accessMode) set('idle_lock', !!body.idle_lock);
   if ('budget_usd' in body) {
     const v = Number(body.budget_usd);
     need(Number.isFinite(v) && v >= 0 && v <= 10000, 'bad_budget', '预算要是 0 到 10000 之间的数字。');
@@ -607,7 +617,7 @@ route('PUT', '/api/settings/password', ({ app, req, body, ...ctx }) => {
   ctx.setHeader('Set-Cookie', app.auth.issueCookie(req)); // except the one that just set it
   app.pushState();
   return settingsView(app, ctx);
-});
+}, { password: true });
 
 route('PUT', '/api/settings/venice-key', ({ app, body, ...ctx }) => {
   if (!app.auth.publicMode) localOnly(ctx);
@@ -651,7 +661,7 @@ route('POST', '/api/auth/login', ({ app, req, body, setHeader }) => {
   if (!r.ok) throw authError(r);
   setHeader('Set-Cookie', r.cookie);
   return { ok: true };
-}, { public: true });
+}, { public: true, password: true });
 
 // ── first run over the internet: the pairing code (design §14.4) ───────
 /** These two count against the same attempt limits as the password (design §14.2 row 4). */
@@ -674,7 +684,7 @@ route('POST', '/api/setup/request', ({ app, req, body }) => {
   need(r.error !== 'full', 'setup_full', '待确认的请求已经满了，稍后再试。', 429);
   log('setup_requested', {});
   return { code: setup.formatCode(r.code), handle: r.handle, expires_at: r.expires_at };
-}, { public: true });
+}, { public: true, password: true });
 
 route('POST', '/api/setup/status', ({ app, req, body, setHeader }) => {
   const who = setupLimit(app, req);
@@ -688,10 +698,10 @@ route('POST', '/api/setup/status', ({ app, req, body, setHeader }) => {
     log('setup_claimed', {});
   }
   return { status: r.status };
-}, { public: true });
+}, { public: true, password: true });
 
 route('POST', '/api/auth/lock', ({ app }) => {
   need(app.auth.passwordSet(), 'no_password', '设了口令才能锁定。');
   app.auth.lock();
   return { ok: true };
-});
+}, { password: true });
