@@ -30,8 +30,12 @@ export class ApiError extends Error {
 let onAuthNeeded = () => {};
 export const setAuthHandler = (fn) => { onAuthNeeded = fn; };
 
+/** Cloudflare Access mode (design §14.8): signing out of Access, and the way to sign in again. */
+export const ACCESS_LOGOUT = '/cdn-cgi/access/logout';
+
 export async function api(method, path, body) {
-  const opts = { method, headers: {}, credentials: 'same-origin' };
+  // Darkroom never redirects an API call. Behind Cloudflare Access, a redirect means the sign-in ran out.
+  const opts = { method, headers: {}, credentials: 'same-origin', redirect: 'manual' };
   if (method !== 'GET') {
     opts.headers['Content-Type'] = 'application/json';
     opts.headers['X-Darkroom'] = '1';
@@ -41,6 +45,13 @@ export async function api(method, path, body) {
   try { res = await fetch(path, opts); } catch { throw new ApiError(0, { error: 'offline', message: '连不上暗房服务。' }); }
   let data = null;
   try { data = await res.json(); } catch { /* empty */ }
+  // Access's redirect to its login page, or its own page where Darkroom would have answered in JSON.
+  if (res.type === 'opaqueredirect' || ((res.status === 401 || res.status === 403) && data === null)) {
+    data = { error: 'access_expired', message: '登录已过期。' };
+    onAuthNeeded(data);
+    throw new ApiError(401, data);
+  }
+  if (res.status === 403 && data?.error === 'access_denied') onAuthNeeded(data);
   if (res.status === 401 && path !== '/api/auth/login') onAuthNeeded(data);
   if (!res.ok) throw new ApiError(res.status, data);
   return data;
@@ -137,6 +148,7 @@ export const ICON = {
   eye: '<svg viewBox="0 0 24 24"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg>',
   settings: '<svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>',
   lock: '<svg viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9.5" rx="2.5"/><path d="M8.5 10.5V8a3.5 3.5 0 017 0v2.5"/></svg>',
+  logout: '<svg viewBox="0 0 24 24"><path d="M14 4.5h3.5a2.5 2.5 0 012.5 2.5v10a2.5 2.5 0 01-2.5 2.5H14"/><path d="M10 8l-4 4 4 4M6 12h9.5"/></svg>',
   publish: '<svg viewBox="0 0 24 24"><path d="M21 3L10 14"/><path d="M21 3l-7 18-4-7-7-4 18-7z"/></svg>',
   up: '<svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>',
   stop: '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>',
