@@ -1,6 +1,6 @@
 // Boot: shell, routing, the SSE stream, status pill, task panel, login and the first-run notice.
-import { $, $$, h, raw, api, setAuthHandler, ICON, clock, spoken, money, jobError } from './util.js';
-import { S, on, fire, upsertJob, active, recent, localQueue, localRunning, cloudRunning, queueEtas, imageRemaining, imageFraction, statusInfo, videoElapsed, textModelName, keySet, spend, startsIn, isRemote, localWord, remoteInfo } from './store.js';
+import { $, $$, h, raw, api, setAuthHandler, ICON, ACCESS_LOGOUT, clock, spoken, money, jobError } from './util.js';
+import { S, on, fire, upsertJob, active, recent, localQueue, localRunning, cloudRunning, queueEtas, imageRemaining, imageFraction, statusInfo, videoElapsed, textModelName, keySet, spend, startsIn, isRemote, localWord, remoteInfo, accessMode } from './store.js';
 import { openDialog, toast } from './ui.js';
 import { VIEWS, parseHash, go } from './nav.js';
 import * as write from './write.js';
@@ -27,7 +27,8 @@ function buildShell() {
     <div class="grow"></div>
     <button data-act="blur" title="模糊缩略图">${raw(ICON.eye)}模糊</button>
     <a href="#settings" data-nav="settings">${raw(ICON.settings)}设置</a>
-    <button data-act="lock" title="锁定">${raw(ICON.lock)}锁定</button>`);
+    <button data-act="lock" title="锁定">${raw(ICON.lock)}锁定</button>
+    <a href="${ACCESS_LOGOUT}" data-act="logout" title="退出 Google 登录" hidden>${raw(ICON.logout)}退出</a>`);
   $('#tabbar').innerHTML = String(h`
     <a href="#write" data-nav="write">${raw(ICON.write)}写作</a>
     <a href="#image" data-nav="image">${raw(ICON.image)}图片</a>
@@ -189,7 +190,7 @@ async function onPanelClick(e) {
 function renderSheet() {
   const el = $('#sheet-in');
   el.innerHTML = String(h`<div class="grab"></div><div data-panel-sheet>${panelHtml()}</div>
-    <div class="tools"><button class="btn" data-act="blur">模糊</button><a class="btn" href="#settings">设置</a>${S.state?.auth?.password_set ? h`<button class="btn" data-act="lock">锁定</button>` : ''}</div>`);
+    <div class="tools"><button class="btn" data-act="blur">模糊</button><a class="btn" href="#settings">设置</a>${accessMode() ? h`<a class="btn" href="${ACCESS_LOGOUT}">退出</a>` : S.state?.auth?.password_set ? h`<button class="btn" data-act="lock">锁定</button>` : ''}</div>`);
   el.onclick = onPanelClick;
 }
 
@@ -216,7 +217,9 @@ export function refreshLive(force = false) {
     if (p) put(p, panelHtml());
   }
   const lockBtn = $('#rail [data-act="lock"]');
-  if (lockBtn) lockBtn.hidden = !S.state?.auth?.password_set;
+  if (lockBtn) lockBtn.hidden = accessMode() || !S.state?.auth?.password_set;
+  const logoutBtn = $('#rail [data-act="logout"]');
+  if (logoutBtn) logoutBtn.hidden = !accessMode();
 }
 
 // ── live stream ─────────────────────────────────────────────────────────
@@ -260,7 +263,7 @@ function connect() {
     if (es.readyState === EventSource.CLOSED) {
       clearTimeout(retryTimer);
       retryTimer = setTimeout(async () => {
-        try { await api('GET', '/api/state'); connect(); } catch (err) { if (err.status !== 401) retryTimer = setTimeout(connect, 3000); }
+        try { await api('GET', '/api/state'); connect(); } catch (err) { if (err.status !== 401 && err.code !== 'access_denied') retryTimer = setTimeout(connect, 3000); }
       }, 500);
     }
   };
@@ -300,11 +303,29 @@ function showLogin(data = {}) {
   setTimeout(() => $('input', wrap)?.focus(), 30);
 }
 function hideLogin() { loginEl?.remove(); loginEl = null; }
-setAuthHandler((data) => showLogin(data || {}));
+
+/** Cloudflare Access mode: the sign-in ran out or no longer passes. Access itself signs people in again. */
+function showAccessGone() {
+  es?.close();
+  if (loginEl) return;
+  const wrap = document.createElement('div');
+  wrap.className = 'overlay login';
+  wrap.innerHTML = String(h`<div class="dialog">
+    <div class="logo"><i></i></div>
+    <h3>暗房</h3>
+    <p>Google 登录已过期。重新打开暗房，用 Google 再登录一次。</p>
+    <button class="btn primary" data-reload style="justify-content:center">重新打开</button>
+    <p class="note"><a href="${ACCESS_LOGOUT}">换个账号</a></p></div>`);
+  $('[data-reload]', wrap).onclick = () => location.reload();
+  document.body.append(wrap);
+  loginEl = wrap;
+}
+setAuthHandler((data) => (accessMode() || String(data?.error || '').startsWith('access_') ? showAccessGone() : showLogin(data || {})));
 
 // ── first run: set the password before anything else ─────────────────────
 let setupEl = null;
 function maybeSetup() {
+  if (accessMode()) return false; // no password in Cloudflare Access mode
   if (S.state?.auth?.password_set || setupEl) return !!setupEl;
   const min = S.state?.auth?.public_mode ? 12 : 6;
   const wrap = document.createElement('div');

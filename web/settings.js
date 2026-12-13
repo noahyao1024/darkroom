@@ -1,5 +1,5 @@
 // 设置 (design §3.6, §8, §13.3).
-import { $, h, api, money, secs } from './util.js';
+import { $, h, api, money, secs, ACCESS_LOGOUT } from './util.js';
 import { S, on } from './store.js';
 import { openDialog, promptBox, confirmBox, toast } from './ui.js';
 
@@ -37,19 +37,22 @@ function renderAll() {
   const s = data.settings;
   const L = data.local;
   const pub = data.public_mode;
+  const acc = data.auth_mode === 'cloudflare-access';
   // Public mode: password and key change from anywhere signed in, with the current password (design §14.2).
-  const canEdit = L || pub;
+  // Cloudflare Access mode: the key changes for an owner signed in with Google, never a service token (§14.8).
+  const canEdit = acc ? !data.access.service : L || pub;
   const k = data.venice_key;
-  const localNote = canEdit ? '' : '（只能在这台 Mac 上改）';
+  const localNote = canEdit || acc ? '' : '（只能在这台 Mac 上改）';
   $('[data-set]', root).innerHTML = String(h`
     <div class="label">访问</div>
-    ${pub ? h`<div class="line"><div>经 HTTPS 访问<small>暗房在公网模式下运行：只经服务器本机的反向代理访问，局域网访问不可用。</small></div></div>`
+    ${acc ? h`<div class="line"><div>Google 登录（Cloudflare Access）<small>只有名单里的 Google 账号能打开。Cloudflare Access 负责登录，暗房在服务器上再逐个请求校验。${data.access.email ? ` 当前：${data.access.email}` : ''}</small></div></div>`
+    : pub ? h`<div class="line"><div>经 HTTPS 访问<small>暗房在公网模式下运行：只经服务器本机的反向代理访问，局域网访问不可用。</small></div></div>`
     : h`<div class="line${L ? '' : ' off'}"><div>允许局域网访问<small>默认只有这台 Mac 能打开。打开后同一网络的设备凭口令访问，传输不加密，只在信任的网络里打开。${s.lan_access ? ` 地址：${data.lan_url}` : ''}${localNote}</small></div><span class="sp"></span>${sw(s.lan_access, 'lan', !L)}</div>`}
-    <button class="line${canEdit ? '' : ' off'}" data-act="password" ${canEdit ? '' : 'disabled'}><div>口令<small>每次打开暗房都要输入，这台 Mac 上也一样。至少 ${pub ? 12 : 6} 位。${localNote}</small></div><span class="sp"></span><span class="v">${data.password_set ? '已设置 · 修改 ›' : '未设置 ›'}</span></button>
-    <div class="line"><div>闲置 30 分钟后锁定<small>锁定后所有设备都要重新输入口令。</small></div><span class="sp"></span>${sw(s.idle_lock, 'idle')}</div>
+    ${acc ? '' : h`<button class="line${canEdit ? '' : ' off'}" data-act="password" ${canEdit ? '' : 'disabled'}><div>口令<small>每次打开暗房都要输入，这台 Mac 上也一样。至少 ${pub ? 12 : 6} 位。${localNote}</small></div><span class="sp"></span><span class="v">${data.password_set ? '已设置 · 修改 ›' : '未设置 ›'}</span></button>
+    <div class="line"><div>闲置 30 分钟后锁定<small>锁定后所有设备都要重新输入口令。</small></div><span class="sp"></span>${sw(s.idle_lock, 'idle')}</div>`}
 
     <div class="label">视频（云端）</div>
-    <button class="line${canEdit ? '' : ' off'}" data-act="key"><div>Venice API key<small>只保存在${pub ? '服务器' : '这台 Mac '}上，页面读不回来${localNote}</small></div><span class="sp"></span><span class="v">${k.set ? `已设置 ····${k.tail} ›` : '未设置 ›'}</span></button>
+    <button class="line${canEdit ? '' : ' off'}" data-act="key"><div>Venice API key<small>只保存在${pub ? '服务器' : '这台 Mac '}上，页面读不回来${acc ? '。改 key 前要在 10 分钟内用 Google 验证过' : ''}${localNote}</small></div><span class="sp"></span><span class="v">${k.set ? `已设置 ····${k.tail} ›` : '未设置 ›'}</span></button>
     <button class="line" data-act="budget"><div>每月预算<small>超过后每次生成都要再确认一次。「本月已用」是按报价估算的，不是余额。</small></div><span class="sp"></span><span class="v">${money(s.budget_usd)} ›</span></button>
     <button class="line" data-act="video-defaults"><div>默认模型</div><span class="sp"></span><span class="v">${modelName(s.video_model)} · ${secs(s.video_duration)} 秒 · ${s.video_resolution} ›</span></button>
 
@@ -158,7 +161,19 @@ async function onClick(e) {
 }
 
 // In public mode a change needs the current password, wherever it is made (design §14.2 row 6).
-const needCurrent = () => data.public_mode && data.password_set;
+// Not in Cloudflare Access mode: there a recent Google sign-in stands in for it (design §14.8).
+const accessMode = () => data.auth_mode === 'cloudflare-access';
+const needCurrent = () => data.public_mode && data.password_set && !accessMode();
+/** Why the key cannot change yet, and the way to sign in with Google again. Hidden until it applies. */
+const reauthNote = (show) => (accessMode() ? h`<div class="note" data-reauth ${show ? '' : 'hidden'} style="margin-bottom:10px">
+  <p>改 key 前要重新用 Google 验证：只认 10 分钟内的登录，这样只偷到登录 cookie 的人换不掉 key。点下面的按钮会先退出，再重新打开 ${location.origin}，用 Google 登录后回到「设置」改。</p>
+  <a class="btn" href="${ACCESS_LOGOUT}">重新用 Google 验证</a></div>` : '');
+/** A 403 reauth_required shows the note instead of a bare error. */
+function keyError(el, er) {
+  const note = $('[data-reauth]', el);
+  if (er.code === 'reauth_required' && note) { note.hidden = false; $('.err', el).hidden = true; return; }
+  $('.err', el).textContent = er.message; $('.err', el).hidden = false;
+}
 const currentField = () => (needCurrent() ? h`<input class="field small" type="password" data-cur placeholder="当前口令" autocomplete="current-password" style="margin-bottom:8px">` : '');
 const currentValue = (el) => (needCurrent() ? { current_password: $('[data-cur]', el).value } : {});
 
@@ -187,12 +202,12 @@ function passwordDialog() {
 
 function keyDialog() {
   const k = data.venice_key;
-  const L = data.local || data.public_mode;
+  const L = accessMode() ? !data.access.service : data.local || data.public_mode;
   const where = data.public_mode ? '服务器' : '这台 Mac ';
   openDialog({
     title: 'Venice API key',
     body: h`<p>${k.set ? `已设置 ····${k.tail}。key 只保存在${where}上，页面读不回来。` : '在 venice.ai 的 Settings → API 新建一个 key，粘贴到这里。'}</p>
-      ${L ? h`${currentField()}<input class="field small" type="password" data-key placeholder="${k.set ? '粘贴新的 key 替换' : '粘贴 API key'}" autocomplete="off">` : h`<p class="note">保存或清除 key 只能在这台 Mac 上操作。</p>`}
+      ${L ? h`${reauthNote(accessMode() && !data.access.fresh)}${currentField()}<input class="field small" type="password" data-key placeholder="${k.set ? '粘贴新的 key 替换' : '粘贴 API key'}" autocomplete="off">` : h`<p class="note">${accessMode() ? '只有用 Google 登录的主人才能保存或清除 key。' : '保存或清除 key 只能在这台 Mac 上操作。'}</p>`}
       <p class="err" hidden></p><p class="note" data-test-result></p>`,
     actions: [
       ...(k.set ? [{ label: '测试', onClick: async ({ el }) => {
@@ -208,7 +223,7 @@ function keyDialog() {
         try {
           const r = await api('DELETE', '/api/settings/venice-key', cur);
           data.venice_key = r.venice_key; renderAll(); toast('key 已清除'); return true;
-        } catch (er) { err.textContent = er.message; err.hidden = false; return false; }
+        } catch (er) { keyError(el, er); return false; }
       } }] : []),
       { label: '关闭' },
       ...(L ? [{ label: '保存并测试', kind: 'primary', onClick: async ({ el }) => {
@@ -222,7 +237,7 @@ function keyDialog() {
           const t = await api('POST', '/api/settings/venice-key/test', {});
           toast(t.ok ? 'key 已保存，测试通过。' : t.code === 'key_invalid' ? 'key 已保存，但 Venice 不接受它。' : 'key 已保存，但现在连不上 Venice。', !t.ok, 5000);
           return true;
-        } catch (er) { err.textContent = er.message; err.hidden = false; return false; }
+        } catch (er) { keyError(el, er); return false; }
       } }] : []),
     ],
   });

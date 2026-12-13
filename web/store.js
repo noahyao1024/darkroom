@@ -89,6 +89,8 @@ export const videoElapsed = (job) => now() - (job.progress?.submitted_at || job.
 
 /** Remote model mode (design §14.3): where text and pictures run, and whether it answers. */
 export const isRemote = () => !!S.state?.local?.remote;
+/** Signed in by Cloudflare Access: no password, no lock, 「退出」 instead (design §14.8). */
+export const accessMode = () => S.state?.auth?.mode === 'cloudflare-access';
 export const localWord = () => (isRemote() ? '模型机' : '本机');
 export function remoteInfo() {
   const l = S.state?.local;
