@@ -23,6 +23,7 @@ let exported = null;       // { id, text, files } for the open post, kept fresh 
 let captionDirty = false;  // typed but not saved yet
 let justDragged = false;
 const streams = new Map(); // caption job id → text so far
+const deletedHere = new Set(); // posts this page deleted: their SSE echo needs no notice
 
 export function init(section) {
   root = section;
@@ -207,7 +208,7 @@ function renderEditor() {
   }
   el.innerHTML = String(h`
     <button class="btn back phone-only" data-act="back">${raw(ICON.back)}帖子</button>
-    <div class="label">素材（按这个顺序发）<span class="sp"></span><span>${cur.assets.length} / ${MAX_ITEMS}</span></div>
+    <div class="label">素材（按这个顺序发）<span class="sp"></span><span data-count></span></div>
     <div class="pmedia" data-media></div>
     <div class="label">文案<span class="sp"></span><button data-act="write"><span class="dot"></span><span data-write-label>让 Rocinante 写</span></button></div>
     <textarea class="field caption" rows="3" data-caption placeholder="写几句给订阅的人看的话。也可以让 Rocinante 照着素材写。"></textarea>
@@ -233,6 +234,7 @@ function renderEditor() {
 function renderMedia() {
   const el = $('[data-media]', root);
   if (!el) return;
+  $('[data-count]', root).textContent = `${cur.assets.length} / ${MAX_ITEMS}`;
   el.innerHTML = String(h`${cur.assets.map((a, i) => h`<div class="tile ph media" data-item="${a.id}" title="拖动换顺序">
       ${thumb(a)}<div class="shade"></div><span class="n">${i + 1}</span>
       ${a.kind === 'video' ? h`<div class="play">${raw(ICON.play)}</div>` : ''}
@@ -376,7 +378,7 @@ async function onPostEvent({ id, post }) {
   else if (i >= 0) posts[i] = post; else posts.unshift(post);
   if (!root.offsetParent) return;
   if (cur?.id === id) {
-    if (!post) { cur = null; toast('这条帖子已经删除了。'); renderAll(); return; }
+    if (!post) { cur = null; if (!deletedHere.has(id)) toast('这条帖子已经删除了。'); renderAll(); return; }
     let full;
     try { full = (await api('GET', `/api/posts/${id}`)).post; } catch { return; }
     if (cur?.id !== id) return;
@@ -458,7 +460,9 @@ async function onClick(e) {
   }
   if (act === 'delete') {
     if (!await confirmBox('删除这条帖子？', '图库里的素材会保留。', '删除', true)) return;
-    try { await api('DELETE', `/api/posts/${cur.id}`); posts = posts.filter((p) => p.id !== cur.id); cur = null; go('publish'); } catch (er) { toast(er.message, true); }
+    const id = cur.id;
+    deletedHere.add(id);
+    try { await api('DELETE', `/api/posts/${id}`); posts = posts.filter((p) => p.id !== id); cur = null; go('publish'); } catch (er) { deletedHere.delete(id); toast(er.message, true); }
   }
 }
 

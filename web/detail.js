@@ -41,7 +41,7 @@ export function infoHtml(a) {
 function usedInHtml(posts = []) {
   if (!posts.length) return h`<p class="note">还没用在帖子里。</p>`;
   const st = { draft: '草稿', scheduled: '已排期', posted: '已发布' };
-  return h`<div class="chain">${posts.map((p) => h`<button class="n" data-post="${p.id}"><span class="k">${st[p.status]}</span>${p.title || '（没有文案）'}</button>`)}</div>`;
+  return h`<div class="chain used">${posts.map((p) => h`<button class="n" data-post="${p.id}"><span class="k">${st[p.status]}</span><span class="tt">${p.title || '（没有文案）'}</span></button>`)}</div>`;
 }
 
 /** Ask before deleting; says when posts not yet posted would lose it (design §13.2). Reads the counts fresh. */

@@ -30,7 +30,8 @@ export function captionUserMessage(assets, caption) {
     if (a.kind === 'video') return `${i + 1}. Video clip: ${a.prompt || '(no description)'}${a.parentPrompt ? ` (made from a picture of: ${a.parentPrompt})` : ''}`;
     return `${i + 1}. Picture: ${a.prompt || '(no description)'}`;
   });
-  const parts = [];
+  // Asked for in so many words: given only a list of prompts, the model tends to answer with a title.
+  const parts = ['Write the caption for this post: one to three full sentences, in the voice described above.'];
   if (lines.length) parts.push(`The post contains, in order:\n${lines.join('\n')}`);
   if (String(caption || '').trim()) parts.push(`Current caption, rewrite it:\n${caption.trim()}`);
   return parts.join('\n\n');
@@ -284,7 +285,7 @@ export function textHandlers({ store, ollama, settings, emitToken, onPost = () =
     }));
     return [
       { role: 'system', content: captionSystemPrompt(settings().account_voice) },
-      { role: 'user', content: captionUserMessage(assets, post.caption) || 'A new set of pictures.' },
+      { role: 'user', content: captionUserMessage(assets, post.caption) },
     ];
   }
 

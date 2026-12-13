@@ -88,6 +88,7 @@ test('caption writer prompts: account voice, the fixed instruction, hard limits 
   assert.ok(s.endsWith(HARD_LIMITS), 'the voice cannot override the hard limits');
   assert.equal(captionSystemPrompt(''), `${DRAFT_PROMPTS.caption}\n\n${HARD_LIMITS}`);
   const u = captionUserMessage([{ kind: 'image', prompt: 'a lake at dawn' }, { kind: 'video', prompt: 'mist drifts', parentPrompt: 'a lake at dawn' }], '旧文案');
+  assert.match(u, /^Write the caption for this post/);
   assert.match(u, /1\. Picture: a lake at dawn/);
   assert.match(u, /2\. Video clip: mist drifts \(made from a picture of: a lake at dawn\)/);
   assert.match(u, /Current caption, rewrite it:\n旧文案/);

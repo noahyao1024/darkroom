@@ -241,6 +241,8 @@ body.blur .media video.player { filter: none; }
 .chain .n .k { width: 34px; color: var(--text-3); font-size: 12px; flex: none; }
 .chain .n.cur { color: var(--text); font-weight: 600; }
 .chain .n.gone { color: var(--text-3); }
+.chain.used .n .k { width: 42px; }
+.chain.used .tt { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chain .th { width: 26px; height: 26px; border-radius: 6px; overflow: hidden; flex: none; background: var(--raised); }
 .chain .th img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .kv { display: grid; grid-template-columns: 64px 1fr; gap: 5px 10px; font-size: 12.5px; color: var(--text-2); }
@@ -316,7 +318,8 @@ body.blur .media video.player { filter: none; }
 .chip.ghost { border-style: dashed; color: var(--text-3); }
 .ped .foot { margin-top: 36px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
 .ped .foot button { color: var(--text-3); font-size: 12.5px; } .ped .foot button:hover { color: var(--danger); }
-.ped .back { margin: 0 0 12px -4px; }
+.ped .back { margin: 0 0 12px -4px; padding-left: 8px; gap: 2px; }
+.ped .back svg { width: 16px; height: 16px; }
 .steps { display: flex; flex-direction: column; gap: 2px; }
 .step { display: flex; gap: 10px; align-items: center; padding: 10px 2px; border-bottom: 1px solid var(--line-soft); font-size: 13px; }
 .step .k { width: 20px; height: 20px; border-radius: 50%; border: 1px solid var(--line); display: grid; place-items: center; font-size: 11px; color: var(--text-3); flex: none; font-variant-numeric: tabular-nums; }
@@ -410,7 +413,8 @@ body.blur .media video.player { filter: none; }
   .plist { padding: 0 12px 16px; border: 0; overflow: visible; }
   .ped { padding: 0 16px 24px; overflow: visible; }
   #v-publish.editing .plist, #v-publish:not(.editing) .ped { display: none; }
-  .pmedia { grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .pmedia { grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .pmedia .add { font-size: 11.5px; }
   .steps-phone { display: flex !important; flex-direction: column; gap: 10px; margin-top: 26px; }
   .steps-phone h2 { font-size: 12px; font-weight: 600; color: var(--text-3); letter-spacing: .04em; margin: 6px 2px 0; }
   .steps-phone .card { background: var(--surface); }
