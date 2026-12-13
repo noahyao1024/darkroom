@@ -65,12 +65,67 @@ All paths, endpoints, and models can be configured with environment variables:
 | `VENICE_URL` | `https://api.venice.ai/api/v1` | Venice API base URL |
 | `DARKROOM_ALLOWED_HOSTS` | *(unset)* | Comma-separated domain names allowed through a local reverse proxy |
 | `DARKROOM_TRUST_PROXY` | `0` | Set `1` behind a local TLS reverse proxy (enables `https://` Origin check & `Secure` cookie) |
+| `DARKROOM_PUBLIC_URL` | *(unset)* | `https://<host>`: **public mode** behind a reverse proxy on the same machine (see below) |
+| `DARKROOM_IMAGE_API_URL` | *(unset)* | OpenAI-compatible `/v1` base for pictures: **remote model mode** (`POST …/images/generations`, streamed) |
+| `DARKROOM_IMAGE_API_KEY` | `LLM_API_KEY` | `Bearer` token for `DARKROOM_IMAGE_API_URL` |
+| `DARKROOM_IMAGE_MODEL` | `z-image-turbo` | Picture model id on that gateway |
+| `DARKROOM_ENV_FILE` | *(unset)* | For `scripts/install.sh`: a `0600` settings file run as `node --env-file=<path>` |
 
 > **Security note on reverse proxies:** Even when `DARKROOM_ALLOWED_HOSTS` and `DARKROOM_TRUST_PROXY=1` are enabled, forwarded requests are never treated as local loopback — password changes, Venice API key changes, and LAN binding toggles remain restricted to direct localhost access on the host machine.
 
+## Public Deployment (public mode, remote models, worker)
+
+Darkroom can run on an always-on machine, reachable over HTTPS, while text and pictures are still made by local models on a second machine (the "model machine"). Each piece is opt-in; with none of the variables below set, nothing changes. Full specification: [design §14](docs/design.md#14-公网模式远程模型worker-和配对码).
+
+```text
+browser ─HTTPS─▶ reverse proxy ─▶ Darkroom (public mode, 127.0.0.1:4310) ─▶ OpenAI-compatible gateway ─▶ worker on the model machine (127.0.0.1:4311) ─▶ Ollama / mflux
+```
+
+**Public mode** (`DARKROOM_PUBLIC_URL=https://darkroom.example.com`) has no switches: it listens on `127.0.0.1` only and trusts forwarding headers only from the proxy on the same machine (anything else is `421`); remote requests are `403` until a password exists; passwords are at least 12 characters; failed attempts lock the address (5 → 1 min, doubling to 1 h) and 20 failures site-wide freeze remote password checks for 15 min, without running scrypt; the session cookie is `__Host-darkroom_session` (`Secure; HttpOnly; SameSite=Strict`, 7 days); changing the password or the Venice key needs the current password; signed-out visitors get only the login page and one identical `401` for every other path; every response carries `X-Robots-Tag: noindex` and `Cache-Control: private, no-store`.
+
+**Remote model mode** (`DARKROOM_IMAGE_API_URL`, with text on `OPENAI_BASE_URL`): pictures are requested from the gateway with `stream: true`; progress, cancellation and errors (model machine offline, busy, gateway down) show up as they do locally. The status pill shows 「模型机 在线/离线」.
+
+**Worker** (on the model machine): `scripts/install-worker.sh` installs `server/worker.mjs` as the LaunchAgent `app.darkroom.worker` on `127.0.0.1:4311`. It merges Ollama's `/v1/models` with the picture model, passes text requests to Ollama untouched, and for pictures unloads Ollama first, runs mflux, streams progress, and enforces the content red line for every caller. One FIFO lock keeps text and pictures from sharing memory; a cancelled picture is stopped (`SIGTERM`, then `SIGKILL`) before the lock is released.
+
+Steps (example names: `darkroom.example.com`, `model-mac`):
+
+1. On the model machine: `scripts/install-worker.sh`, and point your gateway's endpoint for this machine at `http://127.0.0.1:4311` with concurrency 1.
+2. On the server: create a gateway token limited to the text and picture models, then a private settings file (`chmod 600`):
+
+   ```sh
+   DARKROOM_PUBLIC_URL=https://darkroom.example.com
+   OPENAI_BASE_URL=http://127.0.0.1:<gateway-port>/v1
+   LLM_API_KEY=<darkroom-token>
+   DARKROOM_IMAGE_API_URL=http://127.0.0.1:<gateway-port>/v1
+   ```
+
+   and install with `DARKROOM_ENV_FILE=<path> scripts/install.sh`.
+3. Reverse proxy, for example Caddy (if a CDN sits in front, set Caddy's `trusted_proxies` so `{client_ip}` is the visitor):
+
+   ```caddy
+   darkroom.example.com {
+     header {
+       X-Robots-Tag "noindex, nofollow, noarchive"
+       -Server
+       -Via
+     }
+     request_body {
+       max_size 2MiB
+     }
+     reverse_proxy 127.0.0.1:4310 {
+       header_up X-Forwarded-For {client_ip}
+       header_up X-Forwarded-Proto https
+     }
+   }
+   ```
+
+4. First password, set by the owner without it passing through anyone else: run `node --env-file=<path> scripts/setup.mjs open`; the owner opens the site, sets a password and gets a 6-digit pairing code (not a credential) to hand to whoever runs the server, who runs `scripts/setup.mjs confirm <code>`; the owner's page then signs in by itself. `setup.mjs status` lists pending requests, `close` ends the window.
+
+To roll back to a single Mac: `scripts/uninstall.sh` on the server, `scripts/uninstall-worker.sh` on the model machine, point the gateway back at Ollama, and run `scripts/install.sh` there.
+
 ## Testing & Local Fakes
 
-The test suite runs offline against in-process fake Ollama, `mflux`, OpenAI `/v1`, and Venice servers without touching real user data:
+The test suite runs offline against in-process fake Ollama, `mflux`, OpenAI `/v1` (including a gateway that streams pictures), and Venice servers without touching real user data. Public-mode tests send real HTTP requests shaped like a reverse proxy's:
 
 ```sh
 node --test
@@ -89,7 +144,11 @@ DARKROOM_PORT=4377 DARKROOM_HOME=/tmp/dr DARKROOM_MEDIA=/tmp/dr/media VENICE_URL
 server/server.mjs      HTTP server, security headers, static assets, /media, SSE
 server/api.mjs         JSON routes under /api
 server/app.mjs         App wiring, queues, model polling, live status snapshot
-server/auth.mjs        Host allowlist, scrypt password, HMAC sessions, idle lock
+server/auth.mjs        Host allowlist, public-mode request classes, scrypt password, HMAC sessions, idle lock
+server/limiter.mjs     Per-address lockout and site-wide freeze for password attempts (public mode)
+server/setup.mjs       First-run setup over the internet with a pairing code
+server/remote.mjs      Remote model mode: gateway error codes, SSE reader
+server/worker.mjs      The model machine's worker: Ollama pass-through, mflux behind one FIFO lock
 server/db.mjs          SQLite schema and migrations (node:sqlite, WAL)
 server/queue.mjs       Local (concurrency 1, text-first) & cloud (concurrency 2) queues
 server/text.mjs        Ollama & OpenAI /v1 streaming client, chat & draft writers
@@ -99,9 +158,9 @@ server/video/          Video provider interface, Venice adapter, resumable cloud
 server/guard.mjs       Hardcoded content red-line checks
 server/media.mjs       Thumbnails, first-frame JPEG encoding, Range media streaming
 server/secrets.mjs     0600 secrets.json store
-web/                   Zero-build ES module frontend
+web/                   Zero-build ES module frontend (login.html/login.js: the public-mode sign-in page)
 test/                  node:test suite and fake backends
-scripts/               macOS LaunchAgent install/uninstall & password reset
+scripts/               LaunchAgent install/uninstall (server and worker), password reset, setup.mjs (pairing code)
 ```
 
 ## License

@@ -63,6 +63,41 @@ scripts/uninstall.sh    # 移除常驻服务（保留数据库、成品与日志
 | `VENICE_URL` | `https://api.venice.ai/api/v1` | Venice API 地址 |
 | `DARKROOM_ALLOWED_HOSTS` | *(未设置)* | 反向代理模式下允许的域名列表（逗号分隔） |
 | `DARKROOM_TRUST_PROXY` | `0` | 设为 `1` 时信任本机 TLS 反向代理的 `X-Forwarded-Proto: https` 并启用 `Secure` Cookie |
+| `DARKROOM_PUBLIC_URL` | *(未设置)* | `https://<域名>`：**公网模式**，经同一台机器上的反向代理访问（见下） |
+| `DARKROOM_IMAGE_API_URL` | *(未设置)* | 出图用的 OpenAI 兼容 `/v1` 地址：**远程模型模式**（流式 `POST …/images/generations`） |
+| `DARKROOM_IMAGE_API_KEY` | 同 `LLM_API_KEY` | 访问出图网关的 `Bearer` Token |
+| `DARKROOM_IMAGE_MODEL` | `z-image-turbo` | 网关上的图片模型 id |
+| `DARKROOM_ENV_FILE` | *(未设置)* | 给 `scripts/install.sh` 用：一个 `0600` 的配置文件，以 `node --env-file=<path>` 启动 |
+
+## 公网部署（公网模式、远程模型、worker）
+
+暗房可以放在一台常开的机器上从公网经 HTTPS 打开，文字和图片仍由另一台机器（「模型机」）的本地模型生成。各部分都要显式打开，下面的变量都不设时行为不变。完整规格见[设计 §14](docs/design.md#14-公网模式远程模型worker-和配对码)。
+
+```text
+浏览器 ─HTTPS─▶ 反向代理 ─▶ 暗房（公网模式，127.0.0.1:4310）─▶ OpenAI 兼容网关 ─▶ 模型机上的 worker（127.0.0.1:4311）─▶ Ollama / mflux
+```
+
+- **公网模式**（`DARKROOM_PUBLIC_URL=https://darkroom.example.com`）没有任何开关：只监听 `127.0.0.1`，只信任同一台机器上代理的转发头（其他一律 `421`）；没设口令时远程请求一律 `403`；口令至少 12 位；失败按地址锁定（5 次锁 1 分钟，翻倍到 1 小时），全站 20 次失败冻结远程口令校验 15 分钟，被锁时不跑 scrypt；会话 cookie 是 `__Host-darkroom_session`（`Secure; HttpOnly; SameSite=Strict`，7 天）；改口令和 Venice key 要再输当前口令；没登录只能看到登录页，其他路径都是同一个 `401`；每个响应都带 `X-Robots-Tag: noindex` 和 `Cache-Control: private, no-store`。
+- **远程模型模式**（`DARKROOM_IMAGE_API_URL`，文字仍走 `OPENAI_BASE_URL`）：出图以 `stream: true` 请求网关，进度、取消和错误（模型机不在线、正忙、连不上网关）都和本机一样显示；状态胶囊显示「模型机 在线/离线」。
+- **worker**（模型机上）：`scripts/install-worker.sh` 把 `server/worker.mjs` 装成 LaunchAgent `app.darkroom.worker`，监听 `127.0.0.1:4311`。它合并 Ollama 的 `/v1/models` 和图片模型，文字请求原样转给 Ollama；出图先卸载 Ollama 再跑 mflux、流式回传进度，并对所有调用方执行内容红线。一把 FIFO 锁保证文字和图片不同时占内存；取消的出图先停掉进程（`SIGTERM`，再 `SIGKILL`）才释放锁。
+
+步骤（示例名：`darkroom.example.com`、`model-mac`）：
+
+1. 模型机：`scripts/install-worker.sh`，把网关在这台机器上的转发端点指向 `http://127.0.0.1:4311`，并发 1。
+2. 服务器：在网关上给暗房开一个只能用文字和图片模型的 token，写一个私有配置文件（`chmod 600`）：
+
+   ```sh
+   DARKROOM_PUBLIC_URL=https://darkroom.example.com
+   OPENAI_BASE_URL=http://127.0.0.1:<网关端口>/v1
+   LLM_API_KEY=<暗房的 token>
+   DARKROOM_IMAGE_API_URL=http://127.0.0.1:<网关端口>/v1
+   ```
+
+   然后 `DARKROOM_ENV_FILE=<path> scripts/install.sh`。
+3. 反向代理：例如 Caddy，写法见[英文 README](README.md#public-deployment-public-mode-remote-models-worker)；用访客地址覆盖 `X-Forwarded-For`，设 `X-Forwarded-Proto https`，删 `Server` 和 `Via`。
+4. 第一次设口令，口令不经过任何人：运行 `node --env-file=<path> scripts/setup.mjs open`；主人打开网址设口令，页面给出一个 6 位配对码（不是凭据），交给管理服务器的人运行 `scripts/setup.mjs confirm <配对码>`，主人的页面随即自动进入。`setup.mjs status` 列出待确认的请求，`close` 关闭窗口。
+
+回滚到单机：服务器上 `scripts/uninstall.sh`，模型机上 `scripts/uninstall-worker.sh`，把网关改回指向 Ollama，再在模型机上 `scripts/install.sh`。
 
 ## 开发与测试
 

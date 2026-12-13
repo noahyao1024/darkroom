@@ -292,6 +292,7 @@ POST /video/retrieve { "queue_id": "...", "model": "...", "delete_media_on_compl
 - 没有 HTTPS。设置页照实写：「传输不加密，只在信任的网络里打开。」
 - 「锁定」：让所有设备的会话立刻失效，下一次访问都要重新输入口令。
 - key 永远不出现在任何响应和日志里，接口只返回 `{set: true, tail: "k3Qa"}`。
+- 经同一台机器上的反向代理从公网访问，见 §14 的「公网模式」：设了 `DARKROOM_PUBLIC_URL` 之后，上面的局域网和 Host 规则换成 §14.2 那一套。
 
 ## 9. 技术选型
 
@@ -337,6 +338,7 @@ scripts/uninstall.sh
 | `GET /media/:id`，`GET /media/:id/thumb` | 文件 |
 | `GET/PUT /api/settings`，`PUT/DELETE /api/settings/venice-key`，`POST /api/settings/venice-key/test` | 设置 |
 | `POST /api/auth/login`，`POST /api/auth/lock` | 口令 |
+| `POST /api/setup/request`，`POST /api/setup/status` | 首次设置的配对码（§14.4） |
 
 ## 11. 验收
 
@@ -421,3 +423,143 @@ post_assets(post_id, asset_id, position)
 
 手动（中性内容，临时端口和临时目录）：用一张真图建一条帖子，让文字模型写一次文案，走完四个步骤，桌面和手机各截一张发布区的图和 mock 对照。
 
+## 14. 公网模式、远程模型、worker 和配对码
+
+让暗房从公网经 HTTPS 打开，后台和数据放在一台常开的机器上，文字和图片仍由另一台机器（下称「模型机」）的本地模型生成。四块各自独立：不设对应的环境变量，行为和前面 1–13 节完全一样。
+
+### 14.1 架构
+
+```mermaid
+flowchart LR
+  B["浏览器"] -->|HTTPS| P["服务器 · 反向代理<br/>darkroom.example.com"]
+  P -->|"127.0.0.1:4310<br/>X-Forwarded-For / -Proto"| D["服务器 · 暗房（公网模式）<br/>SQLite · 图库 · 队列"]
+  D -->|HTTPS| V["Venice（视频）"]
+  D -->|"OpenAI 兼容网关 /v1<br/>Bearer token"| G["模型网关"]
+  G --> W["模型机 · darkroom worker<br/>127.0.0.1:4311"]
+  W -->|"文字：原样转发"| O["Ollama"]
+  W -->|"图片：先卸载 Ollama，再起进程"| M["mflux"]
+```
+
+- 暗房自己仍然不做 TLS（§12）。HTTPS 由同一台机器上的反向代理终结，暗房只信任从回环地址来的这一个代理。
+- 网关可以是任何 OpenAI 兼容的转发层，只要它把 `/v1/images/generations` 原样转给 worker，并且客户端断开时取消转发。一台模型机上的文字和图片应由同一个转发槽位排队（并发 1），16 GB 内存里不会同时加载两个模型；worker 内部再加一把锁兜底。
+- 浏览器到服务器的长任务都是异步的（入队后经 `/api/events` 推进度），不会碰到前置代理的请求超时。图片请求用 `stream: true`，进度事件持续有字节流动。
+
+### 14.2 公网模式和安全底线
+
+设了 `DARKROOM_PUBLIC_URL=https://<host>` 就是公网模式（必须是 `https`，只能是 `https://<host>`）。下面各条全部生效，没有关闭的开关。
+
+| # | 底线 | 实现 |
+|---|---|---|
+| 1 | 只信任本机代理的转发头 | 只监听 `127.0.0.1`，局域网开关失效且拒绝打开（`public_mode`）。请求分两类，都不是就返回 421：**本机**是对端回环、没有任何转发头、`Host` 是回环名（`localhost`、`127.0.0.1`、`[::1]`）加监听端口；**远程**是对端回环、`Host` 等于公网域名、`X-Forwarded-Proto: https`、带合法的 `X-Forwarded-For`。客户端地址取 `X-Forwarded-For` 的最后一项，代理要用访客地址覆盖这个头。 |
+| 2 | 没设口令时，远程请求一律拒绝 | 远程请求一律 403 `setup_required`（带 `setup_open`）。唯一的例外是 §14.4 的首次设置：只在服务器上手动开放的窗口内，只能提交待确认的请求，拿不到任何数据。 |
+| 3 | 公网口令至少 12 位 | 公网模式下设置或修改口令都要求 12–200 位。设口令时一并存 `password_remote_ok`（长度 ≥ 12）。远程登录先验证口令，再检查这个标记，不满足就 403 `password_too_short`；远程请求带着本机发的会话也一样进不来。 |
+| 4 | 失败要限速并锁定 | 按客户端地址：连续 5 次失败锁 1 分钟，之后每次锁定翻倍，最长 1 小时，成功一次清零。全站：10 分钟内远程失败 ≥ 20 次，冻结所有远程口令校验 15 分钟（本机不受影响）。被锁时直接 429 加 `Retry-After`，不跑 scrypt。登录、改口令和 key 时的当前口令、首次设置的请求和无效句柄都走这个计数（`server/limiter.mjs`）。 |
+| 5 | 会话 cookie | `__Host-darkroom_session`，属性 `Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800`。服务端同样检查签发时间不超过 7 天，并检查 `auth_epoch`。「闲置 30 分钟锁定」保留。 |
+| 6 | 改口令、填/换/删 key 要再输当前口令 | `PUT /api/settings/password` 带 `{current_password, password}`，`PUT`/`DELETE /api/settings/venice-key` 带 `{current_password, …}`。只要已设口令就必须带，本机也一样；这几个接口在公网模式下不再限本机，远程会话凭口令可以操作。会话被盗时，对方换不掉口令或 key。改口令后其他会话全部失效，当前会话换发新 cookie。 |
+| 7 | 所有页面、接口、媒体都要登录 | 没登录的远程请求只能拿到独立的登录页（`/` 和 `/login.html`、`/login.js`、`/styles.css`、`/favicon.svg`）、`POST /api/auth/login`，以及 §14.4 的两个接口：设口令之前一直可以访问；设了口令之后，只在有「已确认、未领取、确认不到 30 分钟」的请求时可以访问。其他路径，包括应用的 JS、`/api/*`、`/api/events`、`/media/*` 和不存在的路径，统一返回 401 和同一个正文 `{"error":"login_required"}`，不暴露路径是否存在。 |
+| 8 | 不被收录，不暴露细节 | 每个响应都带 `X-Robots-Tag: noindex, nofollow, noarchive` 和 `Cache-Control: private, no-store`（防止前置缓存存下 `.js`/`.css`），覆盖处理函数写的值。没有 `Server`、`X-Powered-By` 或版本号；500 只返回 `{"error":"internal"}`；静态文件来自启动时的固定清单，没有目录列表。 |
+| 9 | 内容红线照旧 | §6 不动；worker 再执行一遍（§14.5）。 |
+
+另外：写操作的 `Origin` 必须等于 `DARKROOM_PUBLIC_URL`，`Sec-Fetch-Site` 的检查照旧。设置页在公网模式下隐藏「允许局域网访问」，改口令和 key 的表单加「当前口令」，「传输不加密」的提示换成「经 HTTPS 访问」。`scripts/reset-password.mjs` 同样适用：重置后远程全部 403，要按 §14.4 重新开放首次设置。
+
+私有配置放在一个 0600 的 env 文件里：`DARKROOM_ENV_FILE=<path> scripts/install.sh` 检查文件属于当前用户、权限是 600，然后在 plist 里写成 `node --env-file=<path> server/server.mjs`，配置本身不进 plist。
+
+### 14.3 远程模型模式
+
+| 变量 | 作用 |
+|---|---|
+| `OPENAI_BASE_URL`、`LLM_API_KEY`、`DARKROOM_TEXT_MODEL` | 已有。文字走 `/v1/chat/completions` |
+| `DARKROOM_IMAGE_API_URL` | 设了就走远程出图，例如网关的 `…/v1` |
+| `DARKROOM_IMAGE_API_KEY` | 默认等于 `LLM_API_KEY` |
+| `DARKROOM_IMAGE_MODEL` | 默认 `z-image-turbo` |
+
+- **出图**：`POST {IMAGE_API_URL}/images/generations`，带 `stream: true`，请求体见 §14.5，`signal` 用任务的。进度事件对应到现有的 `phase/step/total/remaining_ms`；第一个事件到达前任务显示「排队中（模型机忙）」（`phase: remote_queued`）。收到 `completed` 后解码、写进图库目录、校验 PNG 尺寸、生成缩略图、入库，`params.model` 记成图片模型 id，耗时用模型机报的 `elapsed_ms`。本机不调用 mflux，也不卸载 Ollama；`recover()` 只删半成品文件：进程一死连接就断了，网关会自己取消。
+- **取消**：任务的 `AbortController` 中止请求，连接断开就是取消信号，一路传到模型机上的 mflux。
+- **错误码**（文字和图片共用，前端都有文案）：
+
+  | 情况 | 错误码 | 页面上 |
+  |---|---|---|
+  | 404 且正文含 `not available on any connected node` | `worker_offline` | 模型机不在线：文字和图片暂时用不了，视频不受影响。 |
+  | 429 或 503 | `remote_busy` | 模型机正忙，稍后点重试。 |
+  | 连不上网关 | `gateway_down` | 连不上模型网关。 |
+  | 401 或 403 | `remote_auth` | 模型网关不接受暗房的 token。 |
+  | worker 的 422 `guard` | `guard` | 沿用 §6 的文案 |
+  | worker 的 `unload_failed`、`image_crashed`、`mflux_missing` | 同名 | 沿用或补齐 |
+  | 流在 `completed` 之前就结束了 | `image_crashed` | 沿用 |
+
+- **状态胶囊**：每 30 秒查一次 `GET {OPENAI_BASE_URL}/models`，每个本机任务开始时也查一次，得出 `text_online`、`image_online`。胶囊显示「模型机 在线/离线」，不再显示「已加载」；任务面板的「本机」换成「模型机」。
+- `/api/text/models` 去掉图片模型 id。
+
+### 14.4 首次设置：配对码
+
+口令、一次性链接和 key 都不该经过第三方（聊天、工单、别人的运行记录）。配对码的方向反过来：主人在自己的浏览器里设口令，屏幕上显示一个不构成凭据的配对码，主人把配对码交给管理服务器的人，由对方在服务器上确认。整个流程不依赖任何外部服务。
+
+- `node scripts/setup.mjs open [--hours 72]`：只在还没设口令时可用，记录 `setup_open_until`。`status` 列出窗口状态和待确认的请求（配对码、时间、地址、浏览器摘要），不含任何秘密。`confirm <配对码>` 确认。`close` 关闭窗口并丢弃待确认的请求。用私有配置时写成 `node --env-file=<path> scripts/setup.mjs …`。
+- `POST /api/setup/request {password}`：只在没设口令且窗口开着时可用，否则 403。口令 12–200 位；每个地址每小时最多 3 次；同时最多 3 个待确认的请求，满了 429；每个请求 30 分钟后过期。存进 `setup_requests`：口令的 scrypt 哈希、6 位配对码（显示成 `123-456`）、句柄的 SHA-256、地址、浏览器（截到 120 字）、创建和过期时间。返回 `{code, handle, expires_at}`，`handle` 是 32 字节随机数，存在这个标签页的 `sessionStorage` 里。
+- `POST /api/setup/status {handle}`：返回 `pending`、`confirmed`、`expired` 或 `unknown`。请求已确认、还没领取、确认不到 30 分钟时，这一次的回答带会话 cookie（同 §14.2 第 5 条）并标记为已领取，只发一次。无效的句柄计入 §14.2 第 4 条的限速。领取之后，或者确认超过 30 分钟之后，没登录的远程请求访问这两个接口得到的就是统一的 401。
+- `confirm` 在一个事务里完成：确认口令仍未设置，找到配对码对应、而且没过期的请求；把它的哈希写成口令并从这条请求里清掉，`password_remote_ok = true`；递增 `auth_epoch`；关闭窗口；丢弃其他待确认的请求。然后打印被确认请求的时间、地址、浏览器，以及丢弃了几条。
+- 页面：没设口令且窗口开着时，登录页显示「首次设置」，口令输两遍。提交后显示配对码、「把它发给管理员确认 · 30 分钟内有效」，每 3 秒查一次，确认后自动进入暗房。窗口没开时只显示「还没有完成首次设置。」。
+
+安全性：配对码只能确认它对应的那一条请求，而那条请求的口令只有主人知道；确认在服务器本机进行；会话只发给持有句柄的那个浏览器。别人看到配对码什么都做不了。窗口期间外人最多能提交待确认的请求，受限速和数量上限约束，并且不会被确认。确认前，管理服务器的人应核实配对码确实来自主人本人。
+
+### 14.5 worker（模型机）
+
+`server/worker.mjs`，零依赖，复用 `guard.mjs`、`image.mjs` 的 `mfluxArgs`/`progressParser` 和 `text.mjs` 的 `Ollama.unloadAll`。`scripts/install-worker.sh` 装成 LaunchAgent `app.darkroom.worker`（`DARKROOM_WORKER_LABEL` 可覆盖，可选 `DARKROOM_WORKER_ENV_FILE`，同样要求 0600），日志在 `~/Library/Logs/Darkroom-worker/`；`scripts/uninstall-worker.sh` 卸载。
+
+| 变量 | 默认 |
+|---|---|
+| `DARKROOM_WORKER_LISTEN` | `127.0.0.1:4311`（只允许回环地址） |
+| `OLLAMA_URL` | `http://127.0.0.1:11434` |
+| `MFLUX_BIN` / `MFLUX_MODEL` / `MFLUX_BASE_MODEL` | 同 `server/config.mjs` |
+| `DARKROOM_WORKER_IMAGE_MODEL` | `z-image-turbo`（对外的模型 id） |
+| `DARKROOM_WORKER_TMP` | `~/Library/Caches/Darkroom-worker`（0700） |
+
+接口：
+
+- `GET /v1/models`：Ollama `/v1/models` 的列表，加一项 `{"id":"z-image-turbo","object":"model","owned_by":"darkroom-worker"}`。Ollama 不在时只返回图片模型。不进锁，出图途中也秒回。
+- `POST /v1/chat/completions`、`/v1/completions`、`/v1/embeddings`、`/v1/responses`、`/v1/messages`：进锁，原样转发到 Ollama 的同一路径。透传请求体和 `Content-Type`、`Accept`、`Anthropic-Version`、`Anthropic-Beta`；回传状态码和 `Content-Type`，流式逐块写回。客户端断开时中止上游请求；上游结束或被中止后释放锁。
+- `POST /v1/images/generations`：见下。其他路径一律 404。
+
+出图请求（OpenAI 形状，加 `steps`、`seed` 两个扩展字段）：
+
+```json
+{ "model": "z-image-turbo", "prompt": "…", "size": "512x768", "n": 1,
+  "response_format": "b64_json", "stream": true, "steps": 9, "seed": 123 }
+```
+
+- 校验：`size` 只能是暗房的四种尺寸；`steps` 4–12，默认 9；`seed` 非负整数，不传就随机；`n` 只能是 1；`prompt` 1–4000 字。
+- **内容红线**：入锁前先用 `checkPrompt` 检查，命中返回 422 `{"error":{"code":"guard","message":…}}`。不管调用方是不是暗房都检查，网关的其他客户端也绕不过 §6。
+- `stream: true` 返回 `text/event-stream`：`image_generation.progress`（`phase` 为 `queued|unloading|loading|generating`，生成时带 `step`、`total`、`remaining_ms`），最后是 `image_generation.completed`（`b64_json`、`output_format`、`size`、`seed`、`elapsed_ms`），出错是 `error`（`unload_failed|image_crashed|mflux_missing`）。每 15 秒写一行 `: ping`。`stream: false` 返回 `{"created":…,"data":[{"b64_json":"…"}],"seed":…,"elapsed_ms":…}`。
+- 流程：进锁 → `unloadAll`（等到 `DARKROOM_UNLOAD_WAIT_MS`，还有模型没卸掉就报 `unload_failed`，不出图）→ 用参数数组启动 mflux（`HF_HUB_OFFLINE=1`、`--no-exif`，输出到临时目录）→ 解析进度 → 读 PNG、编码、发出 → 删临时文件 → 释放锁。
+- **一把 FIFO 锁**覆盖所有文字转发和出图，从卸载 Ollama 开始持有，直到 mflux 真正退出、临时文件删掉为止。
+- **取消**：客户端断开 → `SIGTERM`，`DARKROOM_KILL_GRACE_MS` 后 `SIGKILL` → 等进程退出 → 删半成品 → 释放锁。运行中写 PID 文件；worker 启动时发现上次遗留的 mflux 还活着就先杀掉，再清空临时目录。
+- **本机防护**：只绑回环地址；`Host` 不是回环名返回 421；带 `Origin` 头（来自浏览器）返回 403；POST 必须是 `application/json`。浏览器里的网页没法借道 worker。
+- 日志只记元数据（路径、模型、状态、耗时），不记提示词和正文。
+
+### 14.6 部署和回滚
+
+部署（示例值：服务器上的公网域名 `darkroom.example.com`，模型机 `model-mac`）：
+
+1. **模型机**：`scripts/install-worker.sh`；把网关在这台机器上的转发端点指向 `http://127.0.0.1:4311`，模型列表里写上文字模型和 `z-image-turbo`，并发 1。
+2. **服务器**：给暗房在网关上开一个只能用这两个模型的 token；写一个 0600 的 env 文件：
+
+   ```
+   DARKROOM_PUBLIC_URL=https://darkroom.example.com
+   OPENAI_BASE_URL=http://127.0.0.1:<网关端口>/v1
+   LLM_API_KEY=<暗房的 token>
+   DARKROOM_TEXT_MODEL=rocinante-x:12b
+   DARKROOM_IMAGE_API_URL=http://127.0.0.1:<网关端口>/v1
+   DARKROOM_IMAGE_MODEL=z-image-turbo
+   ```
+
+   然后 `DARKROOM_ENV_FILE=<path> scripts/install.sh`。
+3. **反向代理**：只走 HTTPS；用访客地址覆盖 `X-Forwarded-For`，设 `X-Forwarded-Proto https`；删 `Server`、`Via`；请求体上限 2 MiB；对 `/api/auth/login` 和 `/api/setup/*` 按地址再限速；保留客户端断开时的取消行为。前面如果还有 CDN，不要开会往页面注入脚本的功能（会被 CSP 拦掉），并让这个主机名绕过缓存。
+4. **首次设置**：`node --env-file=<path> scripts/setup.mjs open`，主人打开网址设口令，把配对码交给管理员，管理员 `confirm`。
+
+回滚到只在模型机本机运行：服务器上 `scripts/uninstall.sh`，删掉代理站点；模型机上把网关的转发端点改回 Ollama，`scripts/uninstall-worker.sh`，再 `scripts/install.sh` 就回到 `http://127.0.0.1:4310`。数据库里存的是绝对路径，搬数据时两台机器的用户名要相同。
+
+### 14.7 验收
+
+自动（`npm test`，真实 HTTP 服务，对端回环、带 `Host` 和 `X-Forwarded-*` 模拟代理）：§14.2 的每一条；配对码的窗口、限速和数量上限、过期、只发一次、确认后不再接受请求；远程出图和文字的进度、完成、各错误码和取消（假的 OpenAI 兼容网关）；worker 的文字透传和中止、锁的顺序、`SIGTERM`/`SIGKILL` 和清理、红线、`/v1/models` 的合并和不进锁、本机防护、日志不含内容。
+
+手动：起一个公网模式实例，前面放一个模拟代理的本机反代，接上 worker 和假 mflux 或真模型，跑通登录、配对码、远程出图和取消。
