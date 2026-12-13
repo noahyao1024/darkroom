@@ -85,6 +85,22 @@ const MIGRATIONS = [
   );
   CREATE INDEX post_assets_asset ON post_assets(asset_id);
   `,
+  // First run over the internet: pairing-code requests (design §14.4). No password is ever stored
+  // here in the clear, and the browser's handle only as a SHA-256.
+  `
+  CREATE TABLE setup_requests (
+    id TEXT PRIMARY KEY,
+    code TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    handle_hash TEXT NOT NULL UNIQUE,
+    ip TEXT NOT NULL DEFAULT '',
+    ua TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    confirmed_at INTEGER,
+    claimed_at INTEGER
+  );
+  `,
 ];
 
 // Every asset row carries how many posts use it, and how many of those are not posted yet.
@@ -121,8 +137,9 @@ export class Store {
     if (!s) { s = this.db.prepare(sql); this.stmts.set(sql, s); }
     return s;
   }
-  tx(fn) {
-    this.db.exec('BEGIN');
+  /** immediate: take the write lock up front, for check-then-write against another process (the setup CLI). */
+  tx(fn, { immediate = false } = {}) {
+    this.db.exec(immediate ? 'BEGIN IMMEDIATE' : 'BEGIN');
     try { const r = fn(); this.db.exec('COMMIT'); return r; } catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }
   close() { this.db.close(); }
@@ -342,6 +359,34 @@ export class Store {
   nextDueAfter(t = now()) {
     return this.q(`SELECT MIN(planned_at) AS at FROM posts WHERE status = 'scheduled' AND planned_at > ?`).get(t).at ?? null;
   }
+
+  // pairing-code setup requests (design §14.4)
+  addSetupRequest(r) {
+    this.q(`INSERT INTO setup_requests(id, code, password_hash, handle_hash, ip, ua, created_at, expires_at)
+      VALUES(?,?,?,?,?,?,?,?)`).run(newId(), r.code, r.password_hash, r.handle_hash, r.ip, r.ua, r.created_at, r.expires_at);
+  }
+  /** Not confirmed and not expired, oldest first. */
+  pendingSetupRequests(t = now()) {
+    return this.q('SELECT * FROM setup_requests WHERE confirmed_at IS NULL AND expires_at > ? ORDER BY created_at').all(t);
+  }
+  setupRequestsFrom(ip, since) {
+    return this.q('SELECT COUNT(*) AS n FROM setup_requests WHERE ip = ? AND created_at > ?').get(ip, since).n;
+  }
+  setupRequestByHandle(handleHash) {
+    return this.q('SELECT * FROM setup_requests WHERE handle_hash = ?').get(handleHash) || null;
+  }
+  updateSetupRequest(id, fields) {
+    for (const k of ['confirmed_at', 'claimed_at', 'password_hash']) if (k in fields) this.q(`UPDATE setup_requests SET ${k} = ? WHERE id = ?`).run(fields[k], id);
+  }
+  /** Confirmed since `since` and not yet claimed by its browser. */
+  claimableSetupRequests(since) {
+    return this.q('SELECT COUNT(*) AS n FROM setup_requests WHERE confirmed_at >= ? AND claimed_at IS NULL').get(since).n;
+  }
+  /** Drop requests nobody confirmed: all of them, or only those created before `before`. Returns how many. */
+  deleteUnconfirmedSetup({ before = Number.MAX_SAFE_INTEGER } = {}) {
+    return Number(this.q('DELETE FROM setup_requests WHERE confirmed_at IS NULL AND created_at < ?').run(before).changes);
+  }
+  deleteAllSetup() { this.q('DELETE FROM setup_requests').run(); }
 
   // image timing history for estimates (design §5.2)
   addImageTiming(key, ms) { this.q('INSERT INTO image_timings(key, ms, at) VALUES(?,?,?)').run(key, ms, now()); }

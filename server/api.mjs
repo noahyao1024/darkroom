@@ -9,6 +9,7 @@ import { thumbPath } from './media.mjs';
 import { HttpError, monthStart } from './util.mjs';
 import { log } from './log.mjs';
 import { PUBLIC_PASSWORD_MIN } from './auth.mjs';
+import * as setup from './setup.mjs';
 import crypto from 'node:crypto';
 
 const routes = [];
@@ -650,6 +651,43 @@ route('POST', '/api/auth/login', ({ app, req, body, setHeader }) => {
   if (!r.ok) throw authError(r);
   setHeader('Set-Cookie', r.cookie);
   return { ok: true };
+}, { public: true });
+
+// ── first run over the internet: the pairing code (design §14.4) ───────
+/** These two count against the same attempt limits as the password (design §14.2 row 4). */
+function setupLimit(app, req) {
+  const who = { ip: app.auth.clientIp(req), remote: app.auth.isRemote(req) };
+  const b = app.auth.limiter.blocked(who.ip, who);
+  if (b) throw new HttpError(429, 'too_many_attempts', `尝试太多了，${b.retry_after} 秒后再试。`, { retry_after: b.retry_after });
+  return who;
+}
+
+route('POST', '/api/setup/request', ({ app, req, body }) => {
+  need(setup.windowOpen(app.store), 'setup_closed', '还没有完成首次设置。', 403);
+  const { ip } = setupLimit(app, req);
+  const pw = typeof body.password === 'string' ? body.password : '';
+  need(pw.length >= PUBLIC_PASSWORD_MIN, 'password_short', `口令至少 ${PUBLIC_PASSWORD_MIN} 位。`);
+  need(pw.length <= 200, 'password_long', '口令太长了。');
+  const r = setup.createRequest(app.store, { password: pw, ip, ua: req.headers['user-agent'] });
+  need(r.error !== 'closed', 'setup_closed', '还没有完成首次设置。', 403);
+  need(r.error !== 'rate', 'too_many_requests', `同一个地址一小时内最多提交 ${setup.PER_IP_PER_HOUR} 次。`, 429);
+  need(r.error !== 'full', 'setup_full', '待确认的请求已经满了，稍后再试。', 429);
+  log('setup_requested', {});
+  return { code: setup.formatCode(r.code), handle: r.handle, expires_at: r.expires_at };
+}, { public: true });
+
+route('POST', '/api/setup/status', ({ app, req, body, setHeader }) => {
+  const who = setupLimit(app, req);
+  const r = setup.checkHandle(app.store, body.handle);
+  if (r.status === 'unknown') {
+    const locked = app.auth.limiter.fail(who.ip, who);
+    if (locked) throw new HttpError(429, 'too_many_attempts', `尝试太多了，${locked.retry_after} 秒后再试。`, { retry_after: locked.retry_after });
+  }
+  if (r.claim) {
+    setHeader('Set-Cookie', app.auth.issueCookie(req));
+    log('setup_claimed', {});
+  }
+  return { status: r.status };
 }, { public: true });
 
 route('POST', '/api/auth/lock', ({ app }) => {
