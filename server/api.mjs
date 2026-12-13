@@ -635,7 +635,13 @@ route('POST', '/api/settings/venice-key/test', async ({ app }) => {
 });
 
 route('GET', '/api/text/models', async ({ app }) => {
-  try { return { models: (await app.ollama.tags()).map((m) => m.name) }; } catch { throw new HttpError(502, 'ollama_down', 'Ollama 没有在运行。'); }
+  // Remote mode: the gateway lists the picture model too; it is not a text model (design §14.3).
+  const remote = !!app.cfg.imageApiUrl;
+  let models;
+  try { models = (await app.ollama.tags()).map((m) => m.name); } catch {
+    throw remote ? new HttpError(502, 'gateway_down', '连不上模型网关。') : new HttpError(502, 'ollama_down', 'Ollama 没有在运行。');
+  }
+  return { models: remote ? models.filter((m) => m !== app.cfg.imageModel) : models };
 });
 
 // ── auth ────────────────────────────────────────────────────────────────

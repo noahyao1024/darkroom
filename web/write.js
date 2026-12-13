@@ -1,6 +1,6 @@
 // 写作 (design §3.2): sessions, streaming replies, queued-behind-image notice, "画成图".
 import { $, h, raw, api, ICON, spoken, relDay, jobError, autoGrow } from './util.js';
-import { S, on, active, localRunning, imageRemaining, textModelName } from './store.js';
+import { S, on, active, localRunning, imageRemaining, textModelName, isRemote, localWord } from './store.js';
 import { openMenu, promptBox, confirmBox, toast } from './ui.js';
 import { go, handoff } from './nav.js';
 
@@ -30,7 +30,7 @@ export function init(section) {
               <div class="ft">
                 <button class="chip" data-act="preset" data-preset>设定 · 小说</button>
                 <button class="chip hide-s" data-act="zh" data-zh>只用中文 ✓</button>
-                <span class="sp"></span><span class="where">本机</span>
+                <span class="sp"></span><span class="where" data-where>本机</span>
                 <button class="send" data-act="send" title="发送（⌘/Ctrl + Enter）">${raw(ICON.up)}</button>
               </div>
             </div>
@@ -51,7 +51,10 @@ export function init(section) {
   on('job', ({ job }) => onJob(job));
   on('tick', () => { renderWait(); });
   on('snapshot', () => { if (root.offsetParent) refresh(); });
-  on('state', () => { $('[data-model]', root).textContent = textModelName(); });
+  on('state', () => {
+    $('[data-model]', root).textContent = textModelName();
+    $('[data-where]', root).textContent = localWord();
+  });
 }
 
 export async function show(param) {
@@ -152,7 +155,9 @@ function renderThread(keepScroll = false) {
   const box = $('[data-msgs]', root);
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
   if (!cur || !cur.messages.length) {
-    box.innerHTML = String(h`<div class="empty-thread">在本机用 ${textModelName()} 写作，不联网。<br>先说说想写什么，比如「写一段故事开场：雨夜咖啡馆，两个陌生人相遇。」</div>`);
+    $('[data-where]', root).textContent = localWord();
+    const where = isRemote() ? `在你自己的模型机上用 ${textModelName()} 写作。` : `在本机用 ${textModelName()} 写作，不联网。`;
+    box.innerHTML = String(h`<div class="empty-thread">${where}<br>先说说想写什么，比如「写一段故事开场：雨夜咖啡馆，两个陌生人相遇。」</div>`);
     return;
   }
   box.innerHTML = String(h`${cur.messages.map((m) => h`${m.id === cur.forgotten_before ? h`<div class="forgot">更早的内容模型已经不记得</div>` : ''}${msgHtml(m)}`)}`);

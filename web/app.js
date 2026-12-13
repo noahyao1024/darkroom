@@ -1,6 +1,6 @@
 // Boot: shell, routing, the SSE stream, status pill, task panel, login and the first-run notice.
 import { $, $$, h, raw, api, setAuthHandler, ICON, clock, spoken, money, jobError } from './util.js';
-import { S, on, fire, upsertJob, active, recent, localQueue, localRunning, cloudRunning, queueEtas, imageRemaining, imageFraction, statusInfo, videoElapsed, textModelName, keySet, spend, startsIn } from './store.js';
+import { S, on, fire, upsertJob, active, recent, localQueue, localRunning, cloudRunning, queueEtas, imageRemaining, imageFraction, statusInfo, videoElapsed, textModelName, keySet, spend, startsIn, isRemote, localWord, remoteInfo } from './store.js';
 import { openDialog, toast } from './ui.js';
 import { VIEWS, parseHash, go } from './nav.js';
 import * as write from './write.js';
@@ -87,7 +87,7 @@ function localCard() {
   if (lr?.kind === 'image') {
     const p = lr.progress || {};
     const gen = p.phase === 'generating';
-    const t = gen ? `出图中 · 第 ${p.step} / ${p.total} 步` : p.phase === 'unloading' ? '正在卸载文字模型…' : '正在加载图片模型…';
+    const t = gen ? `出图中 · 第 ${p.step} / ${p.total} 步` : p.phase === 'remote_queued' ? '排队中（模型机忙）' : p.phase === 'unloading' ? '正在卸载文字模型…' : '正在加载图片模型…';
     const elapsed = Date.now() + S.skew - (lr.started_at || Date.now());
     const frac = gen ? imageFraction(lr) : 0;
     return h`<div class="card"><div class="t"><span class="dot"></span><span class="tx">${t}</span></div>
@@ -98,8 +98,14 @@ function localCard() {
     const p = lr.progress || {};
     const what = lr.kind === 'chat' ? `回复中 · ${lr.label}` : `写${lr.label}中`;
     const t = p.phase === 'loading' ? '正在加载文字模型…' : what;
-    const d = p.phase === 'loading' ? `${textModelName()} · 约 7 秒` : `本机${p.rate ? ` · ${p.rate} 字/秒` : ''}`;
+    const d = p.phase === 'loading' ? `${textModelName()} · 约 7 秒` : `${localWord()}${p.rate ? ` · ${p.rate} 字/秒` : ''}`;
     return h`<div class="card"><div class="t"><span class="dot"></span><span class="tx">${t}</span></div><div class="d">${d}</div></div>`;
+  }
+  const r = remoteInfo();
+  if (r) {
+    const l = S.state.local;
+    const d = l.gateway === 'down' ? '连不上模型网关，写作和图片暂时不可用' : `文字${l.text_online ? '在线' : '离线'} · 图片${l.image_online ? '在线' : '离线'}`;
+    return h`<div class="card"><div class="t"><span class="dot${r.online ? '' : ' idle'}"></span>${r.text}</div><div class="d">${d}</div></div>`;
   }
   if (S.state?.local?.text_loaded) {
     return h`<div class="card"><div class="t"><span class="dot"></span>文字模型已加载</div><div class="d">${textModelName()} · 空闲 5 分钟后自动卸载</div></div>`;
@@ -132,9 +138,10 @@ function jobRow(j, etas) {
   let d = '';
   let x = '';
   if (j.status === 'running') {
-    if (j.kind === 'image') d = j.progress?.phase === 'generating' ? `本机 · 第 ${j.progress.step}/${j.progress.total} 步 · 剩 ${clock(imageRemaining(j))}` : '本机 · 正在加载图片模型…';
+    const where = localWord();
+    if (j.kind === 'image') d = j.progress?.phase === 'generating' ? `${where} · 第 ${j.progress.step}/${j.progress.total} 步 · 剩 ${clock(imageRemaining(j))}` : j.progress?.phase === 'remote_queued' ? '排队中（模型机忙）' : `${where} · 正在加载图片模型…`;
     else if (j.kind === 'video') d = `云端 · 生成中 · ${money(j.quote_usd)}`;
-    else d = j.progress?.phase === 'loading' ? '本机 · 正在加载文字模型…' : `本机${j.progress?.rate ? ` · ${j.progress.rate} 字/秒` : ''}`;
+    else d = j.progress?.phase === 'loading' ? `${where} · 正在加载文字模型…` : `${where}${j.progress?.rate ? ` · ${j.progress.rate} 字/秒` : ''}`;
     if (j.lane === 'local') x = j.kind === 'image' ? '取消' : '停止';
   } else if (j.status === 'queued') {
     if (j.lane === 'local') {
@@ -156,7 +163,7 @@ export function panelHtml() {
   const lr = localRunning();
   const live = [...(lr ? [lr] : []), ...localQueue(), ...active().filter((j) => j.lane === 'cloud')];
   const done = recent(20);
-  return h`<h2>本机</h2>${localCard()}<h2>云端</h2>${cloudCard()}<h2>任务</h2>
+  return h`<h2>${localWord()}</h2>${localCard()}<h2>云端</h2>${cloudCard()}<h2>任务</h2>
     <div>${live.map((j) => jobRow(j, etas))}${done.map((j) => jobRow(j, etas))}${!live.length && !done.length ? h`<div class="empty-note">还没有任务。点了生成就可以走开，结果会进图库。</div>` : ''}</div>`;
 }
 
@@ -342,7 +349,7 @@ function maybeNotice() {
     body: h`<p>暗房有两条写进程序的规则，没有开关：</p>
       <ul><li><b>不涉及未成年人。</b>图片和视频的提示词里只要出现未成年人就会被拒绝，不分场景。</li>
       <li><b>不涉及真实的人。</b>不能上传外部图片；写作模型不写真实、可辨认的人。</li></ul>
-      <p>文字和图片始终在这台 Mac 上生成。<b>视频这一步会把首帧图片和动作描述发给第三方（Venice）</b>，按次计费。</p>`,
+      <p>${isRemote() ? '文字和图片在你自己的模型机上生成。' : '文字和图片始终在这台 Mac 上生成。'}<b>视频这一步会把首帧图片和动作描述发给第三方（Venice）</b>，按次计费。</p>`,
     actions: [{ label: '知道了', kind: 'primary', onClick: () => api('PUT', '/api/settings', { onboarded: true }).then((r) => { S.settings = r.settings; }).catch(() => {}) }],
   });
 }

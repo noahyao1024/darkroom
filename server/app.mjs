@@ -6,7 +6,7 @@ import { openSecrets } from './secrets.mjs';
 import { initLog, log } from './log.mjs';
 import { Queues } from './queue.mjs';
 import { Ollama, textHandlers, PRESETS, DEFAULT_TEXT_MODEL, displayModel } from './text.mjs';
-import { imageHandler } from './image.mjs';
+import { imageHandler, remoteImageHandler } from './image.mjs';
 import { createProvider } from './video/provider.mjs';
 import { videoHandler } from './video/job.mjs';
 import { createAuth } from './auth.mjs';
@@ -48,7 +48,12 @@ export function createApp(cfg) {
 
   const store = openDb(path.join(cfg.dataDir, 'darkroom.db'));
   const secrets = openSecrets(cfg.dataDir);
-  const ollama = new Ollama(cfg.ollamaUrl, { apiKey: cfg.llmApiKey, mode: cfg.llmApiMode });
+  // Remote model mode (design §14.3): pictures, and text, come from a gateway to the model machine.
+  const remote = !!cfg.imageApiUrl;
+  const ollama = new Ollama(cfg.ollamaUrl, { apiKey: cfg.llmApiKey, mode: cfg.llmApiMode, remote });
+  // The picture model's own listing, when it is not the same gateway as the text.
+  const imageModels = remote && (ollama.mode !== 'openai' || ollama.v1Url !== cfg.imageApiUrl || cfg.imageApiKey !== cfg.llmApiKey)
+    ? new Ollama(cfg.imageApiUrl, { apiKey: cfg.imageApiKey, mode: 'openai', remote }) : null;
   const provider = createProvider({ baseUrl: cfg.veniceUrl, getKey: () => secrets.veniceKey() });
   let listenPort = cfg.port;
   const auth = createAuth({ store, secrets, port: () => listenPort, allowedHosts: cfg.allowedHosts, trustProxy: cfg.trustProxy, publicUrl: cfg.publicUrl });
@@ -103,6 +108,8 @@ export function createApp(cfg) {
 
   let loadedModels = [];
   let ollamaUp = true;
+  // Remote mode: what the gateway lists right now (design §14.3, the status pill's 「模型机 在线/离线」).
+  let remoteStatus = { gateway: 'unknown', text_online: false, image_online: false };
 
   const getState = () => {
     const s = settings();
@@ -113,6 +120,7 @@ export function createApp(cfg) {
         text_model_name: displayModel(s.text_model),
         text_loaded: loadedModels.includes(s.text_model),
         ollama: ollamaUp ? 'up' : 'down',
+        ...(remote ? { remote: true, ...remoteStatus } : {}),
       },
       cloud: {
         configured: secrets.keyStatus().set,
@@ -144,6 +152,21 @@ export function createApp(cfg) {
     }
   }
 
+  async function refreshRemote() {
+    if (stopped || !remote) return;
+    const ids = async (client) => (await client.tags()).map((m) => m.name);
+    let next;
+    try {
+      const text = await ids(ollama);
+      const image = imageModels ? await ids(imageModels) : text;
+      next = { gateway: 'up', text_online: text.includes(settings().text_model), image_online: image.includes(cfg.imageModel) };
+    } catch {
+      next = { gateway: 'down', text_online: false, image_online: false };
+    }
+    if (stopped) return;
+    if (JSON.stringify(next) !== JSON.stringify(remoteStatus)) { remoteStatus = next; pushState(); }
+  }
+
   // A scheduled post turning due changes the status pill with nothing else happening: wake up for it.
   let dueTimer = null;
   const scheduleDue = () => {
@@ -166,14 +189,15 @@ export function createApp(cfg) {
   const onAsset = (asset, extra = {}) => { if (!stopped && asset) emit('asset', { asset: publicAsset(asset), ...extra }); };
   const handlers = {
     ...textHandlers({ store, ollama, settings, emitToken: (t) => emit('token', t), onPost: (id) => postsChanged([id]) }),
-    image: imageHandler({ store, ollama, cfg, onAsset }),
+    image: remote ? remoteImageHandler({ store, cfg, onAsset }) : imageHandler({ store, ollama, cfg, onAsset }),
     video: videoHandler({ store, provider, cfg, onAsset }),
   };
   const queues = new Queues({
     store, handlers,
     onJob: (job) => {
       emit('job', publicJob(job));
-      if (job.lane === 'local' && job.status !== 'running') refreshModels();
+      if (remote) { if (job.lane === 'local' && job.status === 'running' && !job.progress?.phase) refreshRemote(); } // once as each starts
+      else if (job.lane === 'local' && job.status !== 'running') refreshModels();
       if (job.kind === 'video' || job.status !== 'running') pushState();
     },
   });
@@ -181,14 +205,19 @@ export function createApp(cfg) {
   let modelTimer = null;
 
   return {
-    cfg, store, secrets, ollama, provider, auth, queues, settings, getState, publicJob, publicAsset, publicPost, pushState, postsChanged, refreshModels,
+    cfg, store, secrets, ollama, provider, auth, queues, settings, getState, publicJob, publicAsset, publicPost, pushState, postsChanged, refreshModels, refreshRemote,
     setPort: (p) => { listenPort = p; },
     start() {
       queues.recover();
       queues.start();
-      refreshModels();
       scheduleDue();
-      modelTimer = setInterval(refreshModels, 5000);
+      if (remote) {
+        refreshRemote();
+        modelTimer = setInterval(refreshRemote, cfg.remotePollMs);
+      } else {
+        refreshModels();
+        modelTimer = setInterval(refreshModels, 5000);
+      }
       modelTimer.unref();
       log('app_started', { port: listenPort });
     },

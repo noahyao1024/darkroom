@@ -2,6 +2,7 @@
 import { HARD_LIMITS, checkPrompt, checkCaption } from './guard.mjs';
 import { JobError } from './queue.mjs';
 import { sleep } from './util.mjs';
+import { remoteErrorCode } from './remote.mjs';
 
 export const DEFAULT_TEXT_MODEL = 'rocinante-x:12b';
 export const CONTEXT_CHARS = 20000;
@@ -76,10 +77,12 @@ export function contextWindow(messages, targetId) {
 }
 
 export class Ollama {
-  constructor(url, { apiKey = '', mode = 'ollama' } = {}) {
+  /** remote: a gateway to another machine (design §14.3), so its failures get the remote error codes. */
+  constructor(url, { apiKey = '', mode = 'ollama', remote = false } = {}) {
     this.url = String(url || '').replace(/\/+$/, '');
     this.apiKey = apiKey;
     this.mode = mode === 'openai' ? 'openai' : 'ollama';
+    this.remote = remote;
     this.v1Url = /\/v1$/i.test(this.url) ? this.url : `${this.url}/v1`;
   }
 
@@ -96,11 +99,12 @@ export class Ollama {
       });
     } catch (e) {
       if (signal?.aborted) throw e;
-      throw new JobError('ollama_down');
+      throw new JobError(this.remote ? 'gateway_down' : 'ollama_down');
     }
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      throw new JobError(res.status === 404 && /model/i.test(text) ? 'model_missing' : 'ollama_error', { http: res.status });
+      const remote = this.remote && remoteErrorCode(res.status, text);
+      throw new JobError(remote || (res.status === 404 && /model/i.test(text) ? 'model_missing' : 'ollama_error'), { http: res.status });
     }
     return res;
   }

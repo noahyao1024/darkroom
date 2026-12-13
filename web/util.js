@@ -97,6 +97,13 @@ export function jobError(job) {
   const T = {
     image_crashed: '出图中断了，可能是内存不够（别的程序在用文字模型）。',
     mflux_missing: '找不到出图程序（mflux）。',
+    unload_failed: '文字模型没能卸载，为了不挤爆内存，这张图没有出。稍后点重试。',
+    // Remote model mode (design §14.3).
+    worker_offline: '模型机不在线：文字和图片暂时用不了，视频不受影响。',
+    remote_busy: '模型机正忙，稍后点重试。',
+    gateway_down: '连不上模型网关。',
+    remote_auth: '模型网关不接受暗房的 token。',
+    remote_error: '模型机出错了。',
     ollama_down: 'Ollama 没有在运行。',
     ollama_error: '文字模型出错了。',
     model_missing: 'Ollama 里没有这个文字模型，去设置里换一个。',
