@@ -36,16 +36,20 @@ function renderAll() {
   if (!data) return;
   const s = data.settings;
   const L = data.local;
+  const pub = data.public_mode;
+  // Public mode: password and key change from anywhere signed in, with the current password (design §14.2).
+  const canEdit = L || pub;
   const k = data.venice_key;
-  const localNote = L ? '' : '（只能在这台 Mac 上改）';
+  const localNote = canEdit ? '' : '（只能在这台 Mac 上改）';
   $('[data-set]', root).innerHTML = String(h`
     <div class="label">访问</div>
-    <div class="line${L ? '' : ' off'}"><div>允许局域网访问<small>默认只有这台 Mac 能打开。打开后同一网络的设备凭口令访问，传输不加密，只在信任的网络里打开。${s.lan_access ? ` 地址：${data.lan_url}` : ''}${localNote}</small></div><span class="sp"></span>${sw(s.lan_access, 'lan', !L)}</div>
-    <button class="line${L ? '' : ' off'}" data-act="password" ${L ? '' : 'disabled'}><div>口令<small>每次打开暗房都要输入，这台 Mac 上也一样。至少 6 位。${localNote}</small></div><span class="sp"></span><span class="v">${data.password_set ? '已设置 · 修改 ›' : '未设置 ›'}</span></button>
+    ${pub ? h`<div class="line"><div>经 HTTPS 访问<small>暗房在公网模式下运行：只经服务器本机的反向代理访问，局域网访问不可用。</small></div></div>`
+    : h`<div class="line${L ? '' : ' off'}"><div>允许局域网访问<small>默认只有这台 Mac 能打开。打开后同一网络的设备凭口令访问，传输不加密，只在信任的网络里打开。${s.lan_access ? ` 地址：${data.lan_url}` : ''}${localNote}</small></div><span class="sp"></span>${sw(s.lan_access, 'lan', !L)}</div>`}
+    <button class="line${canEdit ? '' : ' off'}" data-act="password" ${canEdit ? '' : 'disabled'}><div>口令<small>每次打开暗房都要输入，这台 Mac 上也一样。至少 ${pub ? 12 : 6} 位。${localNote}</small></div><span class="sp"></span><span class="v">${data.password_set ? '已设置 · 修改 ›' : '未设置 ›'}</span></button>
     <div class="line"><div>闲置 30 分钟后锁定<small>锁定后所有设备都要重新输入口令。</small></div><span class="sp"></span>${sw(s.idle_lock, 'idle')}</div>
 
     <div class="label">视频（云端）</div>
-    <button class="line${L ? '' : ' off'}" data-act="key"><div>Venice API key<small>只保存在这台 Mac 上，页面读不回来${localNote}</small></div><span class="sp"></span><span class="v">${k.set ? `已设置 ····${k.tail} ›` : '未设置 ›'}</span></button>
+    <button class="line${canEdit ? '' : ' off'}" data-act="key"><div>Venice API key<small>只保存在${pub ? '服务器' : '这台 Mac '}上，页面读不回来${localNote}</small></div><span class="sp"></span><span class="v">${k.set ? `已设置 ····${k.tail} ›` : '未设置 ›'}</span></button>
     <button class="line" data-act="budget"><div>每月预算<small>超过后每次生成都要再确认一次。「本月已用」是按报价估算的，不是余额。</small></div><span class="sp"></span><span class="v">${money(s.budget_usd)} ›</span></button>
     <button class="line" data-act="video-defaults"><div>默认模型</div><span class="sp"></span><span class="v">${modelName(s.video_model)} · ${secs(s.video_duration)} 秒 · ${s.video_resolution} ›</span></button>
 
@@ -153,11 +157,18 @@ async function onClick(e) {
   }
 }
 
+// In public mode a change needs the current password, wherever it is made (design §14.2 row 6).
+const needCurrent = () => data.public_mode && data.password_set;
+const currentField = () => (needCurrent() ? h`<input class="field small" type="password" data-cur placeholder="当前口令" autocomplete="current-password" style="margin-bottom:8px">` : '');
+const currentValue = (el) => (needCurrent() ? { current_password: $('[data-cur]', el).value } : {});
+
 function passwordDialog() {
-  if (!data.local) { toast('设置口令只能在这台 Mac 上操作。', true); return; }
+  if (!data.local && !data.public_mode) { toast('设置口令只能在这台 Mac 上操作。', true); return; }
+  const min = data.public_mode ? 12 : 6;
   openDialog({
     title: data.password_set ? '修改口令' : '设置口令',
-    body: h`<p>至少 6 位。用 scrypt 存成哈希，不存原文。修改后其他设备都要重新登录。</p>
+    body: h`<p>至少 ${min} 位。用 scrypt 存成哈希，不存原文。修改后其他设备都要重新登录。</p>
+      ${currentField()}
       <input class="field small" type="password" data-p1 placeholder="新口令" autocomplete="new-password">
       <input class="field small" type="password" data-p2 placeholder="再输一次" autocomplete="new-password" style="margin-top:8px">
       <p class="err" hidden></p>`,
@@ -166,9 +177,9 @@ function passwordDialog() {
       { label: '保存', kind: 'primary', onClick: async ({ el }) => {
         const p1 = $('[data-p1]', el).value; const p2 = $('[data-p2]', el).value;
         const err = $('.err', el);
-        if (p1.length < 6) { err.textContent = '口令至少 6 位。'; err.hidden = false; return false; }
+        if (p1.length < min) { err.textContent = `口令至少 ${min} 位。`; err.hidden = false; return false; }
         if (p1 !== p2) { err.textContent = '两次输入不一样。'; err.hidden = false; return false; }
-        try { data = await api('PUT', '/api/settings/password', { password: p1 }); renderAll(); toast('口令已保存'); return true; } catch (er) { err.textContent = er.message; err.hidden = false; return false; }
+        try { data = await api('PUT', '/api/settings/password', { ...currentValue(el), password: p1 }); renderAll(); toast('口令已保存'); return true; } catch (er) { err.textContent = er.message; err.hidden = false; return false; }
       } },
     ],
   });
@@ -176,11 +187,12 @@ function passwordDialog() {
 
 function keyDialog() {
   const k = data.venice_key;
-  const L = data.local;
+  const L = data.local || data.public_mode;
+  const where = data.public_mode ? '服务器' : '这台 Mac ';
   openDialog({
     title: 'Venice API key',
-    body: h`<p>${k.set ? `已设置 ····${k.tail}。key 只保存在这台 Mac 上，页面读不回来。` : '在 venice.ai 的 Settings → API 新建一个 key，粘贴到这里。'}</p>
-      ${L ? h`<input class="field small" type="password" data-key placeholder="${k.set ? '粘贴新的 key 替换' : '粘贴 API key'}" autocomplete="off">` : h`<p class="note">保存或清除 key 只能在这台 Mac 上操作。</p>`}
+    body: h`<p>${k.set ? `已设置 ····${k.tail}。key 只保存在${where}上，页面读不回来。` : '在 venice.ai 的 Settings → API 新建一个 key，粘贴到这里。'}</p>
+      ${L ? h`${currentField()}<input class="field small" type="password" data-key placeholder="${k.set ? '粘贴新的 key 替换' : '粘贴 API key'}" autocomplete="off">` : h`<p class="note">保存或清除 key 只能在这台 Mac 上操作。</p>`}
       <p class="err" hidden></p><p class="note" data-test-result></p>`,
     actions: [
       ...(k.set ? [{ label: '测试', onClick: async ({ el }) => {
@@ -188,10 +200,15 @@ function keyDialog() {
         $('[data-test-result]', el).textContent = r.ok ? '测试通过，Venice 接受这个 key。' : r.code === 'key_invalid' ? 'Venice 不接受这个 key。' : '现在连不上 Venice。';
         return false;
       } }] : []),
-      ...(k.set && L ? [{ label: '清除', kind: 'danger', onClick: async () => {
+      ...(k.set && L ? [{ label: '清除', kind: 'danger', onClick: async ({ el }) => {
+        const err = $('.err', el);
+        if (needCurrent() && !$('[data-cur]', el).value) { err.textContent = '先输入当前口令。'; err.hidden = false; return false; }
+        const cur = currentValue(el);
         if (!await confirmBox('清除 key？', '清除后视频区不可用，写作和图片照常。', '清除', true)) return false;
-        const r = await api('DELETE', '/api/settings/venice-key', {});
-        data.venice_key = r.venice_key; renderAll(); toast('key 已清除'); return true;
+        try {
+          const r = await api('DELETE', '/api/settings/venice-key', cur);
+          data.venice_key = r.venice_key; renderAll(); toast('key 已清除'); return true;
+        } catch (er) { err.textContent = er.message; err.hidden = false; return false; }
       } }] : []),
       { label: '关闭' },
       ...(L ? [{ label: '保存并测试', kind: 'primary', onClick: async ({ el }) => {
@@ -199,7 +216,7 @@ function keyDialog() {
         const err = $('.err', el);
         if (!key) { err.textContent = '先粘贴 key。'; err.hidden = false; return false; }
         try {
-          const r = await api('PUT', '/api/settings/venice-key', { key });
+          const r = await api('PUT', '/api/settings/venice-key', { ...currentValue(el), key });
           data.venice_key = r.venice_key;
           renderAll();
           const t = await api('POST', '/api/settings/venice-key/test', {});

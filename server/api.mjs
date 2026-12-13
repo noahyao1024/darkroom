@@ -8,6 +8,7 @@ import { contextWindow } from './text.mjs';
 import { thumbPath } from './media.mjs';
 import { HttpError, monthStart } from './util.mjs';
 import { log } from './log.mjs';
+import { PUBLIC_PASSWORD_MIN } from './auth.mjs';
 import crypto from 'node:crypto';
 
 const routes = [];
@@ -33,6 +34,25 @@ const guard = (text, check = checkPrompt) => {
   const hit = check(text);
   if (hit) throw new HttpError(422, 'guard', hit.message, { term: hit.term });
 };
+const AUTH_MESSAGES = {
+  wrong_password: '口令不对。',
+  no_password: '还没有设口令。',
+  current_password_required: '先输入当前口令。',
+  password_too_short: `这个口令不到 ${PUBLIC_PASSWORD_MIN} 位，不能从外网登录。在服务器本机改一个更长的口令。`,
+};
+const authError = (r) => new HttpError(r.status, r.code,
+  r.code === 'too_many_attempts' ? `错误次数太多，${r.retry_after || 60} 秒后再试。` : AUTH_MESSAGES[r.code], { retry_after: r.retry_after });
+
+/**
+ * Who may change the password or the key. Outside public mode: this Mac only. In public mode:
+ * anyone signed in, local or remote, who types the current password again (design §14.2 row 6).
+ */
+function mayChangeSecrets(app, ctx, body) {
+  if (!app.auth.publicMode) return localOnly(ctx);
+  if (!app.auth.passwordSet()) return;
+  const r = app.auth.confirmPassword(ctx.req, body.current_password);
+  if (!r.ok) throw authError(r);
+}
 
 // ── state ───────────────────────────────────────────────────────────────
 route('GET', '/api/state', ({ app }) => app.getState());
@@ -522,6 +542,7 @@ function settingsView(app, ctx) {
     password_set: app.auth.passwordSet(),
     local: ctx.local,
     lan_url: `http://${app.lanName()}:${app.cfg.port}`,
+    public_mode: app.auth.publicMode,
   };
 }
 
@@ -532,6 +553,7 @@ route('PUT', '/api/settings', async ({ app, body, ...ctx }) => {
   const set = (k, v) => store.setSetting(k, v);
   if ('lan_access' in body) {
     localOnly(ctx);
+    if (body.lan_access) need(!app.auth.publicMode, 'public_mode', '公网模式下不能打开局域网访问。', 403);
     if (body.lan_access) need(app.auth.passwordSet(), 'password_required', '先设口令，再打开局域网访问。');
     set('lan_access', !!body.lan_access);
     ctx.afterResponse(() => app.relisten());
@@ -574,10 +596,12 @@ route('PUT', '/api/settings', async ({ app, body, ...ctx }) => {
 
 // Set or change the password. It cannot be cleared: once set, every visit needs it.
 route('PUT', '/api/settings/password', ({ app, req, body, ...ctx }) => {
-  localOnly(ctx);
+  const min = app.auth.publicMode ? PUBLIC_PASSWORD_MIN : PASSWORD_MIN;
+  if (!app.auth.publicMode) localOnly(ctx);
   const pw = typeof body.password === 'string' ? body.password : '';
-  need(pw.length >= PASSWORD_MIN, 'password_short', `口令至少 ${PASSWORD_MIN} 位。`);
+  need(pw.length >= min, 'password_short', `口令至少 ${min} 位。`);
   need(pw.length <= 200, 'password_long', '口令太长了。');
+  mayChangeSecrets(app, { ...ctx, req }, body);
   app.auth.setPassword(pw); // signs every device out
   ctx.setHeader('Set-Cookie', app.auth.issueCookie(req)); // except the one that just set it
   app.pushState();
@@ -585,17 +609,18 @@ route('PUT', '/api/settings/password', ({ app, req, body, ...ctx }) => {
 });
 
 route('PUT', '/api/settings/venice-key', ({ app, body, ...ctx }) => {
-  localOnly(ctx);
+  if (!app.auth.publicMode) localOnly(ctx);
   const key = String(body.key || '').trim();
   need(/^[\x21-\x7e]{10,300}$/.test(key), 'bad_key', '这不像一个 API key。');
+  mayChangeSecrets(app, ctx, body);
   app.secrets.update({ venice_key: key });
   log('venice_key_saved', {});
   app.pushState();
   return { venice_key: app.secrets.keyStatus() };
 });
 
-route('DELETE', '/api/settings/venice-key', ({ app, ...ctx }) => {
-  localOnly(ctx);
+route('DELETE', '/api/settings/venice-key', ({ app, body, ...ctx }) => {
+  mayChangeSecrets(app, ctx, body);
   app.secrets.update({ venice_key: undefined });
   log('venice_key_cleared', {});
   app.pushState();
@@ -616,10 +641,7 @@ route('GET', '/api/text/models', async ({ app }) => {
 // ── auth ────────────────────────────────────────────────────────────────
 route('POST', '/api/auth/login', ({ app, req, body, setHeader }) => {
   const r = app.auth.login(req, String(body.password || ''));
-  if (!r.ok) {
-    const msg = { wrong_password: '口令不对。', too_many_attempts: `错误次数太多，${r.retry_after || 60} 秒后再试。`, no_password: '还没有设口令。' }[r.code];
-    throw new HttpError(r.status, r.code, msg, { retry_after: r.retry_after });
-  }
+  if (!r.ok) throw authError(r);
   setHeader('Set-Cookie', r.cookie);
   return { ok: true };
 }, { public: true });

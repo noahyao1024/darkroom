@@ -17,6 +17,7 @@ let draftJob = null;
 let draftText = '';
 let feed;
 let local = true;
+let publicMode = false;
 let submitting = false;
 const dismissed = new Set(JSON.parse(localStorage.getItem('darkroom.dismissed-v') || '[]'));
 const playing = new Set();
@@ -59,7 +60,7 @@ export function init(section) {
 }
 
 export async function show(param) {
-  api('GET', '/api/settings').then((r) => { local = r.local; renderEnd(); }).catch(() => {});
+  api('GET', '/api/settings').then((r) => { local = r.local; publicMode = !!r.public_mode; renderEnd(); }).catch(() => {});
   await loadFrames(param);
   if (!catalog) await loadCatalog();
   if (!feed.items.length && !feed.done) feed.loadMore();
@@ -175,9 +176,9 @@ function paintEnd(el) {
     return set(h`${m ? priceRow : ''}
       <div class="setup card">
         <div class="t"><span class="dot cloud"></span>视频要用 Venice 的 API，还没有填 key</div>
-        <ol><li>在 <a href="https://venice.ai" target="_blank" rel="noopener noreferrer">venice.ai</a> 注册并充值（最低 $5）</li><li>在 Settings → API 新建一个 key</li><li>粘贴到这里，只保存在这台 Mac 上</li></ol>
-        ${local ? h`<div class="row" style="flex-wrap:nowrap"><input class="field small" type="password" data-key placeholder="粘贴 API key" autocomplete="off" style="flex:1;min-width:0"><button class="btn" data-act="save-key">保存并测试</button></div>`
-          : h`<p class="note">保存 key 只能在这台 Mac 上操作。</p>`}
+        <ol><li>在 <a href="https://venice.ai" target="_blank" rel="noopener noreferrer">venice.ai</a> 注册并充值（最低 $5）</li><li>在 Settings → API 新建一个 key</li><li>${publicMode ? h`在<a href="#settings">设置</a>里粘贴，要再输一次当前口令；只保存在服务器上` : '粘贴到这里，只保存在这台 Mac 上'}</li></ol>
+        ${local && !publicMode ? h`<div class="row" style="flex-wrap:nowrap"><input class="field small" type="password" data-key placeholder="粘贴 API key" autocomplete="off" style="flex:1;min-width:0"><button class="btn" data-act="save-key">保存并测试</button></div>`
+          : publicMode ? '' : h`<p class="note">保存 key 只能在这台 Mac 上操作。</p>`}
         <p class="note" style="margin-top:10px">写作和图片不需要它，照常可用。</p>
       </div>`);
   }
