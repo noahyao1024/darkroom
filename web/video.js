@@ -1,6 +1,6 @@
 // 视频 (design §3.4): first frame from the library only, motion prompt, Venice model, live quote.
 import { $, h, raw, api, ICON, ring, clock, spoken, money, secs, jobError, autoGrow } from './util.js';
-import { S, on, active, recent, videoElapsed, keySet, spend } from './store.js';
+import { S, on, active, recent, videoElapsed, keySet, spend, accessMode } from './store.js';
 import { toast, openMenu, confirmBox } from './ui.js';
 import { go } from './nav.js';
 import { createFeed } from './feed.js';
@@ -176,7 +176,7 @@ function paintEnd(el) {
     return set(h`${m ? priceRow : ''}
       <div class="setup card">
         <div class="t"><span class="dot cloud"></span>视频要用 Venice 的 API，还没有填 key</div>
-        <ol><li>在 <a href="https://venice.ai" target="_blank" rel="noopener noreferrer">venice.ai</a> 注册并充值（最低 $5）</li><li>在 Settings → API 新建一个 key</li><li>${publicMode ? h`在<a href="#settings">设置</a>里粘贴，要再输一次当前口令；只保存在服务器上` : '粘贴到这里，只保存在这台 Mac 上'}</li></ol>
+        <ol><li>在 <a href="https://venice.ai" target="_blank" rel="noopener noreferrer">venice.ai</a> 注册并充值（最低 $5）</li><li>在 Settings → API 新建一个 key</li><li>${publicMode ? h`在<a href="#settings">设置</a>里粘贴，${accessMode() ? '登录超过 10 分钟要先重新用 Google 验证' : '要再输一次当前口令'}；只保存在服务器上` : '粘贴到这里，只保存在这台 Mac 上'}</li></ol>
         ${local && !publicMode ? h`<div class="row" style="flex-wrap:nowrap"><input class="field small" type="password" data-key placeholder="粘贴 API key" autocomplete="off" style="flex:1;min-width:0"><button class="btn" data-act="save-key">保存并测试</button></div>`
           : publicMode ? '' : h`<p class="note">保存 key 只能在这台 Mac 上操作。</p>`}
         <p class="note" style="margin-top:10px">写作和图片不需要它，照常可用。</p>
