@@ -59,6 +59,19 @@ export function estimateImageMs(store, width, height, steps = 9) {
   return Math.round(((base - LOAD_MS) * steps) / 9 + LOAD_MS);
 }
 
+const tailKey = (w, h) => `${w * h}:tail`;
+
+/**
+ * mflux's own "time left" ends at the last step; decoding and saving the picture come after it.
+ * To begin with 3.9 s plus 4.1 s per megapixel (measured: 8.0 s at 832×1216, 5.5 s at 512×768), then
+ * the mean of the last 5 measured for this size.
+ */
+export function estimateTailMs(store, width, height) {
+  const recent = store?.recentImageTimings(tailKey(width, height), 5) || [];
+  if (recent.length) return Math.round(recent.reduce((a, b) => a + b, 0) / recent.length);
+  return Math.round(3900 + width * height * 0.0041);
+}
+
 export function mfluxArgs({ model, baseModel = 'z-image-turbo', prompt, width, height, steps, seed, output }) {
   return [
     '--model', model, '--base-model', baseModel,
@@ -84,9 +97,10 @@ export function imageHandler({ store, ollama, cfg, onAsset = () => {} }) {
       const assetId = newId();
       const output = mediaFile(cfg.mediaDir, assetId, 'png');
       const est = estimateImageMs(store, width, height, steps);
+      const tail = estimateTailMs(store, width, height);
 
       // Only one model fits in memory: unload the text model first (design §4).
-      ctx.progress({ phase: 'unloading', est_ms: est, at: now() });
+      ctx.progress({ phase: 'unloading', est_ms: est, tail_ms: tail, at: now() });
       await ollama.unloadAll({ timeoutMs: cfg.unloadWaitMs, signal: ctx.signal });
 
       ctx.progress({ phase: 'loading', output, at: now() });
@@ -97,10 +111,13 @@ export function imageHandler({ store, ollama, cfg, onAsset = () => {} }) {
       });
       ctx.progress({ pid: child.pid });
 
+      let lastStepAt = null;
       const onEvent = (ev) => {
         if (ev.step === undefined) return;
         const remaining = ev.remainingSec !== null ? ev.remainingSec * 1000 : null;
-        ctx.progress({ phase: 'generating', step: ev.step, total: ev.total, remaining_ms: remaining, at: now() });
+        const at = now();
+        if (ev.step >= ev.total) lastStepAt ??= at;
+        ctx.progress({ phase: 'generating', step: ev.step, total: ev.total, remaining_ms: remaining, at });
       };
       child.stderr.on('data', progressParser(onEvent));
       child.stdout.on('data', progressParser(onEvent));
@@ -135,6 +152,7 @@ export function imageHandler({ store, ollama, cfg, onAsset = () => {} }) {
         params: { steps, seed, elapsed_ms: elapsed, model: cfg.mfluxModel }, source_message_id, parent_asset_id,
       });
       onAsset(asset);
+      if (lastStepAt) store.addImageTiming(tailKey(width, height), now() - lastStepAt);
       return { asset_id: asset.id, progress: { ...ctx.job.progress, phase: 'done', step: steps, total: steps, elapsed_ms: elapsed, pid: null } };
     },
 
@@ -168,7 +186,8 @@ export function remoteImageHandler({ store, cfg, onAsset = () => {} }) {
       const assetId = newId();
       const output = mediaFile(cfg.mediaDir, assetId, 'png');
       const est = estimateImageMs(store, width, height, steps);
-      ctx.progress({ phase: 'remote_queued', est_ms: est, output, at: now() });
+      const tail = estimateTailMs(store, width, height);
+      ctx.progress({ phase: 'remote_queued', est_ms: est, tail_ms: tail, output, at: now() });
       const started = now();
 
       let res;
@@ -194,12 +213,14 @@ export function remoteImageHandler({ store, cfg, onAsset = () => {} }) {
       }
 
       let done = null;
+      let lastStepAt = null;
       try {
         for await (const { event, data } of sseEvents(res.body)) {
           if (event === 'image_generation.progress') {
             const phase = REMOTE_PHASES[data?.phase] || 'remote_queued';
             const p = { phase, at: now() };
             if (phase === 'generating') Object.assign(p, { step: Number(data.step) || 0, total: Number(data.total) || steps, remaining_ms: Number.isFinite(data.remaining_ms) ? data.remaining_ms : null });
+            if (phase === 'generating' && p.step >= p.total) lastStepAt ??= p.at;
             ctx.progress(p);
           } else if (event === 'image_generation.completed') {
             done = data;
@@ -232,6 +253,8 @@ export function remoteImageHandler({ store, cfg, onAsset = () => {} }) {
         params: { steps, seed, elapsed_ms: elapsed, model: cfg.imageModel }, source_message_id, parent_asset_id,
       });
       onAsset(asset);
+      // Here the tail also covers the picture's way back from the model machine.
+      if (lastStepAt) store.addImageTiming(tailKey(width, height), now() - lastStepAt);
       return { asset_id: asset.id, progress: { ...ctx.job.progress, phase: 'done', step: steps, total: steps, elapsed_ms: elapsed } };
     },
 

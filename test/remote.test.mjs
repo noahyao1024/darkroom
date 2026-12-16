@@ -38,9 +38,11 @@ test('remote picture: waits, then progress from the model machine; the file, thu
     gw.state.queueMs = 300;
     const id = await picture(t, { seed: 77 });
     await waitFor(() => job(t, id).progress.phase === 'remote_queued', { message: '排队中（模型机忙）' });
+    assert.equal(job(t, id).progress.tail_ms, 5512, 'what comes after the last step, for the page to add');
     await waitFor(() => job(t, id).progress.phase === 'generating', { message: 'generating' });
     const j = await settled(t, id);
     assert.equal(j.status, 'done');
+    assert.equal(t.app.store.recentImageTimings(`${512 * 768}:tail`).length, 1, 'and this picture\'s own, for the next one');
 
     const req = gw.state.requests.find((r) => r.url === '/v1/images/generations');
     assert.equal(req.auth, `Bearer ${GATEWAY_TOKEN}`);

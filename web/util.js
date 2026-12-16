@@ -72,6 +72,8 @@ export function spoken(ms) {
   const m = Math.floor(s / 60);
   return s % 60 ? `${m} 分 ${s % 60} 秒` : `${m} 分钟`;
 }
+/** "剩 1:28" while the estimate lasts; once it has run out and the work is still going, 「即将完成」, never "剩 0:00". */
+export const leftText = (ms, fmt = clock) => (ms >= 500 ? `剩 ${fmt(ms)}` : '即将完成');
 /** 380000 → "约 6 分钟" style rounding for estimates */
 export function about(ms) {
   const s = Math.max(0, Math.round((ms || 0) / 1000));

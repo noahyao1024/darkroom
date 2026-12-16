@@ -1,5 +1,5 @@
 // 图片 (design §3.3): prompt, prompt writer, sizes, count, advanced, results grid.
-import { $, h, raw, api, ICON, ring, about, spoken, clock, jobError, autoGrow } from './util.js';
+import { $, h, raw, api, ICON, ring, about, spoken, clock, leftText, jobError, autoGrow } from './util.js';
 import { on, active, recent, localQueue, queueEtas, imageRemaining, imageFraction, startsIn, isRemote } from './store.js';
 import { toast, openMenu } from './ui.js';
 import { go, takeHandoff } from './nav.js';
@@ -205,7 +205,7 @@ function runTile(j, etas) {
   if (j.status === 'running') {
     const p = j.progress || {};
     if (p.phase === 'generating') {
-      return h`<div class="tile run" data-job="${j.id}" style="aspect-ratio:${ar}">${raw(ring(imageFraction(j)))}<b>第 ${p.step} / ${p.total} 步</b>剩 ${spoken(imageRemaining(j))}<button data-cancel="${j.id}">取消</button></div>`;
+      return h`<div class="tile run" data-job="${j.id}" style="aspect-ratio:${ar}">${raw(ring(imageFraction(j)))}<b>第 ${p.step} / ${p.total} 步</b>${leftText(imageRemaining(j), spoken)}<button data-cancel="${j.id}">取消</button></div>`;
     }
     return h`<div class="tile run" data-job="${j.id}" style="aspect-ratio:${ar}">${raw(ring(0.25, false, true))}<b>${p.phase === 'remote_queued' ? '排队中（模型机忙）' : p.phase === 'unloading' ? '正在卸载文字模型…' : '正在加载图片模型…'}</b>约 ${spoken(imageRemaining(j))}<button data-cancel="${j.id}">取消</button></div>`;
   }

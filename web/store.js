@@ -1,5 +1,5 @@
 // Live state from the SSE stream, plus the derived numbers every view shows (design §3.1, §4).
-import { clock } from './util.js';
+import { clock, leftText } from './util.js';
 
 export const S = {
   state: null,
@@ -42,12 +42,35 @@ export function localQueue() {
   return [...q.filter((j) => TEXT.has(j.kind)), ...q.filter((j) => !TEXT.has(j.kind))];
 }
 
+const LEAD_MS = 15000; // unloading and loading before the first step, as the server's own table has it
+
+/**
+ * ms until a picture is finished. Two numbers to go by: the usual total for this size, counted from
+ * the start; and mflux's own estimate for the steps it has left, plus what comes after the last one
+ * (`tail_ms`: decoding, saving, the way back from the model machine). Neither goes below what the
+ * steps not yet begun will take: a slow step holds the number there instead of running it down to 0.
+ */
 export function imageRemaining(job, t = now()) {
   const p = job.progress || {};
-  if (job.status === 'queued') return job.params?.est_ms || 180000;
-  if (p.phase === 'generating' && p.remaining_ms !== null && p.remaining_ms !== undefined) return Math.max(0, p.remaining_ms - (t - p.at));
   const est = p.est_ms || job.params?.est_ms || 180000;
-  return Math.max(0, est - (t - (job.started_at || t)));
+  // Not started, here or on the model machine: nothing to count down yet.
+  if (job.status === 'queued' || p.phase === 'remote_queued') return est;
+  const tail = p.tail_ms || 0;
+  const steps = p.total || job.params?.steps || 9;
+  const step = p.phase === 'generating' ? p.step || 0 : 0;
+  const started = job.started_at || t;
+  const perStep = (est - LEAD_MS - tail) / steps;
+  const usual = Math.max(0, est - (t - started), (steps - step - 1) * perStep + tail);
+  if (!step || p.remaining_ms === null || p.remaining_ms === undefined) return usual;
+  const left = steps - step;
+  const at = p.at || t;
+  const since = Math.max(0, t - at);
+  if (left <= 0) return Math.max(0, tail - since);
+  const byMflux = Math.max(p.remaining_ms - since, (p.remaining_ms * (left - 1)) / left) + tail;
+  // After one step mflux has only its slowest step to go by, and comes out some 10 s long. If that step
+  // arrived when the usual total says it should, the total is the better number until the next one.
+  const onTime = est - (at - started) >= left * perStep + tail;
+  return step === 1 && onTime ? usual : byMflux;
 }
 
 export function imageFraction(job, t = now()) {
@@ -105,7 +128,7 @@ export function statusInfo() {
   const lr = localRunning();
   if (lr?.kind === 'image') {
     const p = lr.progress || {};
-    if (p.phase === 'generating') return { text: `出图 ${p.step}/${p.total} · 剩 ${clock(imageRemaining(lr))}`, dot: 'local' };
+    if (p.phase === 'generating') return { text: `出图 ${p.step}/${p.total} · ${leftText(imageRemaining(lr))}`, dot: 'local' };
     if (p.phase === 'remote_queued') return { text: '排队中（模型机忙）', dot: 'local' };
     return { text: '正在加载图片模型…', dot: 'local' };
   }

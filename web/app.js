@@ -1,5 +1,5 @@
 // Boot: shell, routing, the SSE stream, status pill, task panel, login and the first-run notice.
-import { $, $$, h, raw, api, setAuthHandler, ICON, ACCESS_LOGOUT, clock, spoken, money, jobError } from './util.js';
+import { $, $$, h, raw, api, setAuthHandler, ICON, ACCESS_LOGOUT, clock, leftText, spoken, money, jobError } from './util.js';
 import { S, on, fire, upsertJob, active, recent, localQueue, localRunning, cloudRunning, queueEtas, imageRemaining, imageFraction, statusInfo, videoElapsed, textModelName, keySet, spend, startsIn, isRemote, localWord, remoteInfo, accessMode } from './store.js';
 import { openDialog, toast } from './ui.js';
 import { VIEWS, parseHash, go } from './nav.js';
@@ -92,7 +92,7 @@ function localCard() {
     const elapsed = Date.now() + S.skew - (lr.started_at || Date.now());
     const frac = gen ? imageFraction(lr) : 0;
     return h`<div class="card"><div class="t"><span class="dot"></span><span class="tx">${t}</span></div>
-      <div class="d">${lr.params.width}×${lr.params.height} · 已 ${clock(elapsed)} · 剩 ${clock(imageRemaining(lr))}</div>
+      <div class="d">${lr.params.width}×${lr.params.height} · 已 ${clock(elapsed)} · ${leftText(imageRemaining(lr))}</div>
       <div class="bar"><i style="width:${Math.round(frac * 100)}%"></i></div></div>`;
   }
   if (lr) {
@@ -140,7 +140,7 @@ function jobRow(j, etas) {
   let x = '';
   if (j.status === 'running') {
     const where = localWord();
-    if (j.kind === 'image') d = j.progress?.phase === 'generating' ? `${where} · 第 ${j.progress.step}/${j.progress.total} 步 · 剩 ${clock(imageRemaining(j))}` : j.progress?.phase === 'remote_queued' ? '排队中（模型机忙）' : `${where} · 正在加载图片模型…`;
+    if (j.kind === 'image') d = j.progress?.phase === 'generating' ? `${where} · 第 ${j.progress.step}/${j.progress.total} 步 · ${leftText(imageRemaining(j))}` : j.progress?.phase === 'remote_queued' ? '排队中（模型机忙）' : `${where} · 正在加载图片模型…`;
     else if (j.kind === 'video') d = `云端 · 生成中 · ${money(j.quote_usd)}`;
     else d = j.progress?.phase === 'loading' ? `${where} · 正在加载文字模型…` : `${where}${j.progress?.rate ? ` · ${j.progress.rate} 字/秒` : ''}`;
     if (j.lane === 'local') x = j.kind === 'image' ? '取消' : '停止';
