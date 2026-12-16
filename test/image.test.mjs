@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { openDb } from '../server/db.mjs';
 import { Queues } from '../server/queue.mjs';
 import { Ollama, textHandlers } from '../server/text.mjs';
-import { imageHandler, parseProgressLine, progressParser, estimateImageMs, mfluxArgs } from '../server/image.mjs';
+import { imageHandler, parseProgressLine, progressParser, estimateImageMs, estimateTailMs, mfluxArgs } from '../server/image.mjs';
 import { loadConfig } from '../server/config.mjs';
 import { startFakeOllama } from './fakes/ollama.mjs';
 import { tmpDir, waitFor } from './helpers.mjs';
@@ -39,6 +39,16 @@ test('estimates: measured table first, then the mean of the last five runs', () 
   const store = openDb(path.join(tmpDir(), 'e.db'));
   for (const ms of [170000, 178000, 175000, 1, 2, 3]) store.addImageTiming(`${832 * 1216}x9`, ms);
   assert.equal(estimateImageMs(store, 832, 1216, 9), Math.round((3 + 2 + 1 + 175000 + 178000) / 5));
+});
+
+test('the tail after the last step: a guess by size first, then the mean of the last five measured', () => {
+  assert.equal(estimateTailMs(null, 832, 1216), 8048); // measured: 8.0 s
+  assert.equal(estimateTailMs(null, 512, 768), 5512); // measured: 5.5 s
+  const store = openDb(path.join(tmpDir(), 't.db'));
+  for (const ms of [9000, 8200, 8000, 1, 2, 3]) store.addImageTiming(`${832 * 1216}:tail`, ms);
+  assert.equal(estimateTailMs(store, 832, 1216), Math.round((3 + 2 + 1 + 8000 + 8200) / 5));
+  assert.equal(estimateTailMs(store, 512, 768), 5512, 'another size has its own');
+  assert.equal(estimateImageMs(store, 832, 1216, 9), 180000, 'and the tails are not mistaken for whole runs');
 });
 
 test('mflux arguments: an array (no shell), --no-exif, the design flags', () => {
@@ -92,6 +102,10 @@ test('image job: unloads Ollama first, reports steps, saves file, thumbnail and 
   assert.ok(fs.existsSync(path.join(cfg.dataDir, 'thumbs', `${asset.id}.jpg`)), 'thumbnail made with sips');
   assert.equal(assets.length, 1);
   assert.equal(store.recentImageTimings(`${64 * 96}x4`).length, 1);
+  // The page adds the tail to mflux's own estimate; this run's goes into the next one's.
+  assert.equal(store.getJob(job.id).progress.tail_ms, estimateTailMs(null, 64, 96));
+  const [tail] = store.recentImageTimings(`${64 * 96}:tail`);
+  assert.ok(tail >= 0 && tail < 5000, `measured from the last step to the finished picture: ${tail} ms`);
   await q.stop(); await fake.close();
 });
 

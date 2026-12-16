@@ -207,7 +207,10 @@ function renderWait() {
     wait.hidden = !show;
     if (atBottom) box.scrollTop = box.scrollHeight;
   }
-  if (show) $('[data-wait-text]', root).textContent = `出图还要约 ${spoken(imageRemaining(lr))}，这条回复排在它后面。`;
+  if (show) {
+    const ms = imageRemaining(lr);
+    $('[data-wait-text]', root).textContent = `${ms >= 500 ? `出图还要约 ${spoken(ms)}` : '出图即将完成'}，这条回复排在它后面。`;
+  }
 }
 
 async function ensureChat() {
