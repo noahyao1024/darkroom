@@ -172,6 +172,31 @@ test('SSE: snapshot on connect, then job and token events', async () => {
   }
 });
 
+test('SSE: a `ping` event when nothing else happens, so the page can tell a dead stream from a quiet one', async () => {
+  const t = await boot({ env: { DARKROOM_PING_MS: '30' } });
+  try {
+    const ctrl = new AbortController();
+    const res = await fetch(t.url + '/api/events', { signal: ctrl.signal });
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let text = '';
+    const before = Date.now();
+    while ((text.match(/^event: ping$/gm) || []).length < 2) {
+      const { value, done } = await reader.read();
+      assert.ok(!done, 'the stream stays open');
+      text += dec.decode(value, { stream: true });
+    }
+    // A named event with data: EventSource hands the page nothing for a comment line.
+    const ping = /^event: ping\ndata: (.+)$/m.exec(text);
+    const { now } = JSON.parse(ping[1]);
+    assert.ok(now >= before && now <= Date.now(), 'with the server\'s clock');
+    assert.ok(!/^: ping/m.test(text));
+    ctrl.abort();
+  } finally {
+    await t.close();
+  }
+});
+
 test('restart: a running image and a queued reply both finish after the server restarts', async () => {
   const t = await boot();
   const home = t.app.cfg.dataDir;

@@ -143,6 +143,12 @@ Apple M4（16 GB）实测（中性提示词）：
 
 任务状态：`queued` → `running` → `done` / `failed` / `cancelled`。浏览器通过一条 SSE 连接（`GET /api/events`）收全部更新，连上时先收到一份完整快照。
 
+**这条连接会无声地断。** iOS 上的浏览器在开始下载时（对 WebKit 来说页面正在被离开）和页面进过后台之后会丢掉它，不报错，也不重连，页面上的步数和倒计时就此停住。所以：
+
+- 服务器没有别的事件时每 10 秒发一个 `ping` 事件（带服务器时间）。注释行不行，`EventSource` 不会把它交给页面。
+- 页面 25 秒没收到任何事件就重开连接；回到前台时错过一个 `ping` 就重开；点了下载 1.5 秒后重开一次。
+- 重开后的快照补上断开期间的变化：状态变了的任务照常触发页面里的任务事件，图片和视频列表重新取第一页并入。
+
 ## 5. 三条生成链路
 
 ### 5.1 文字
@@ -327,7 +333,7 @@ scripts/uninstall.sh
 
 | 方法和路径 | 作用 |
 |---|---|
-| `GET /api/events` | SSE：`snapshot`、`state`、`job`、`token`、`asset` |
+| `GET /api/events` | SSE：`snapshot`、`state`、`job`、`token`、`asset`、`post`（§13）、`ping`（§4） |
 | `GET /api/state` | 两条队列、已加载的模型、本月花费、是否有 key |
 | `GET/POST /api/chats`，`GET/PATCH/DELETE /api/chats/:id` | 会话 |
 | `POST /api/chats/:id/messages` | 发消息，返回任务；`{regenerate: <message_id>}` 重写 |

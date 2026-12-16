@@ -17,6 +17,14 @@ export function h(strings, ...vals) {
 export const $ = (sel, root = document) => root.querySelector(sel);
 export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 export function render(el, tpl) { el.innerHTML = String(tpl); return el; }
+const lastHtml = new WeakMap();
+/** Set el's HTML unless it is what was set last: a list that has not changed keeps its pictures instead of loading them again. */
+export function put(el, html) {
+  const s = String(html);
+  if (lastHtml.get(el) === s) return;
+  lastHtml.set(el, s);
+  el.innerHTML = s;
+}
 
 export class ApiError extends Error {
   constructor(status, data) {
@@ -164,6 +172,16 @@ export const ring = (frac, cloud, spin) => {
   const off = 138.2 * (1 - Math.max(0.03, Math.min(1, frac || 0)));
   return `<svg class="ring${cloud ? ' cloud' : ''}${spin ? ' spin' : ''}" viewBox="0 0 50 50"><circle class="bg" cx="25" cy="25" r="22"/><circle class="fg" cx="25" cy="25" r="22" style="stroke-dashoffset:${off}"/></svg>`;
 };
+
+/** Start a download with a link that is in the page, so that app.js sees the click: it has a stream to reopen. */
+export function download(url, filename = '') {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
 
 export function debounce(fn, ms) {
   let t;

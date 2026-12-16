@@ -1,5 +1,5 @@
 // Boot: shell, routing, the SSE stream, status pill, task panel, login and the first-run notice.
-import { $, $$, h, raw, api, setAuthHandler, ICON, ACCESS_LOGOUT, clock, leftText, spoken, money, jobError } from './util.js';
+import { $, $$, h, raw, put, api, setAuthHandler, ICON, ACCESS_LOGOUT, clock, leftText, spoken, money, jobError } from './util.js';
 import { S, on, fire, upsertJob, active, recent, localQueue, localRunning, cloudRunning, queueEtas, imageRemaining, imageFraction, statusInfo, videoElapsed, textModelName, keySet, spend, startsIn, isRemote, localWord, remoteInfo, accessMode } from './store.js';
 import { openDialog, toast } from './ui.js';
 import { VIEWS, parseHash, go } from './nav.js';
@@ -195,14 +195,6 @@ function renderSheet() {
   el.onclick = onPanelClick;
 }
 
-const lastHtml = new WeakMap();
-function put(el, html) {
-  const s = String(html);
-  if (lastHtml.get(el) === s) return;
-  lastHtml.set(el, s);
-  el.innerHTML = s;
-}
-
 /** Re-render everything that moves with time or jobs; skipped while a press is in progress. */
 export function refreshLive(force = false) {
   if (pointerDown && !force) return;
@@ -224,13 +216,24 @@ export function refreshLive(force = false) {
 }
 
 // ── live stream ─────────────────────────────────────────────────────────
+// The server says something at least every 10 s (a `ping` when nothing else happens). A longer
+// silence is a connection that died without an error: WebKit drops it that way when a download starts
+// (to it, the page is being left) and after a spell in the background. Nothing reconnects by itself
+// then, so the page opens a new stream, and the snapshot it starts with catches everything up.
+const PING_MS = 10000;
+const STALE_MS = 25000;
 let es = null;
 let retryTimer = null;
+let downloadTimer = null;
+let heard = 0;
 function connect() {
-  es?.close();
-  es = new EventSource('/api/events');
-  es.addEventListener('snapshot', (e) => {
-    const d = JSON.parse(e.data);
+  disconnect();
+  heard = Date.now();
+  const src = new EventSource('/api/events');
+  es = src;
+  const listen = (type, fn) => src.addEventListener(type, (e) => { heard = Date.now(); fn(JSON.parse(e.data)); });
+  listen('snapshot', (d) => {
+    const before = S.jobs;
     S.state = d.state;
     S.skew = d.state.now - Date.now();
     S.settings = d.settings;
@@ -239,29 +242,34 @@ function connect() {
     document.body.classList.toggle('blur', !!d.settings.blur);
     hideLogin();
     fire('snapshot', d);
+    // The views act on a job changing status. What changed while the stream was away gets its event now.
+    for (const j of d.jobs) {
+      const prev = before.get(j.id);
+      if (prev && prev.status !== j.status) fire('job', { job: j, prev });
+    }
     fire('jobs');
     refreshLive(true);
     maybeNotice();
   });
-  es.addEventListener('state', (e) => {
-    S.state = JSON.parse(e.data);
+  listen('state', (d) => {
+    S.state = d;
     S.skew = S.state.now - Date.now();
     fire('state', S.state);
     refreshLive();
   });
-  es.addEventListener('job', (e) => {
-    const j = JSON.parse(e.data);
+  listen('job', (j) => {
     const prev = S.jobs.get(j.id);
     upsertJob(j);
     fire('job', { job: j, prev });
     refreshLive();
   });
-  es.addEventListener('token', (e) => fire('token', JSON.parse(e.data)));
-  es.addEventListener('asset', (e) => fire('asset', JSON.parse(e.data)));
-  es.addEventListener('post', (e) => fire('post', JSON.parse(e.data)));
-  es.onerror = () => {
+  listen('token', (d) => fire('token', d));
+  listen('asset', (d) => fire('asset', d));
+  listen('post', (d) => fire('post', d));
+  listen('ping', (d) => { S.skew = d.now - Date.now(); });
+  src.onerror = () => {
     S.connected = false;
-    if (es.readyState === EventSource.CLOSED) {
+    if (src.readyState === EventSource.CLOSED) {
       clearTimeout(retryTimer);
       retryTimer = setTimeout(async () => {
         try { await api('GET', '/api/state'); connect(); } catch (err) { if (err.status !== 401 && err.code !== 'access_denied') retryTimer = setTimeout(connect, 3000); }
@@ -269,11 +277,30 @@ function connect() {
     }
   };
 }
+/** Close the stream and call off whatever was about to reopen it. */
+function disconnect() {
+  es?.close();
+  es = null;
+  clearTimeout(retryTimer);
+  clearTimeout(downloadTimer);
+}
+function checkStream(limit = STALE_MS) {
+  if (es && Date.now() - heard > limit) connect();
+}
+// Back in view: one missed ping is reason enough.
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkStream(PING_MS + 2000); });
+// A download starting, by a link or by util.js's download(): the stream is about to be dropped, or
+// already has been. One new stream after the last of a batch, not one per file.
+document.addEventListener('click', (e) => {
+  if (!es || !e.target.closest?.('a[download]')) return;
+  clearTimeout(downloadTimer);
+  downloadTimer = setTimeout(connect, 1500);
+}, true);
 
 // ── login (design §8) ────────────────────────────────────────────────────
 let loginEl = null;
 function showLogin(data = {}) {
-  es?.close();
+  disconnect();
   if (loginEl) return;
   const onMac = data.error === 'locked' || data.local === true;
   const wrap = document.createElement('div');
@@ -307,7 +334,7 @@ function hideLogin() { loginEl?.remove(); loginEl = null; }
 
 /** Cloudflare Access mode: the sign-in ran out or no longer passes. Access itself signs people in again. */
 function showAccessGone() {
-  es?.close();
+  disconnect();
   if (loginEl) return;
   const wrap = document.createElement('div');
   wrap.className = 'overlay login';
@@ -393,5 +420,5 @@ buildShell();
 addEventListener('hashchange', route);
 route();
 connect();
-setInterval(() => { fire('tick'); refreshLive(); }, 1000);
+setInterval(() => { checkStream(); fire('tick'); refreshLive(); }, 1000);
 on('asset', () => refreshLive());

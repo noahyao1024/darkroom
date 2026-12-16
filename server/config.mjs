@@ -94,5 +94,7 @@ export function loadConfig(overrides = {}) {
     veniceBackoffMs: (e.DARKROOM_VENICE_BACKOFF_MS || '5000,15000,45000').split(',').map(Number),
     unloadWaitMs: Number(e.DARKROOM_UNLOAD_WAIT_MS || 15000),
     killGraceMs: Number(e.DARKROOM_KILL_GRACE_MS || 5000),
+    // How often /api/events says something when nothing else is happening (design §4).
+    pingMs: Number(e.DARKROOM_PING_MS || 10000),
   };
 }

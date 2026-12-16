@@ -1,5 +1,5 @@
 // 视频 (design §3.4): first frame from the library only, motion prompt, Venice model, live quote.
-import { $, h, raw, api, ICON, ring, clock, spoken, money, secs, jobError, autoGrow } from './util.js';
+import { $, h, raw, put, api, ICON, ring, clock, spoken, money, secs, jobError, autoGrow, download } from './util.js';
 import { S, on, active, recent, videoElapsed, keySet, spend, accessMode } from './store.js';
 import { toast, openMenu, confirmBox } from './ui.js';
 import { go } from './nav.js';
@@ -121,7 +121,7 @@ const privacyTag = (m) => (m.privacy === 'private' ? h`<span class="tag">不留�
 function renderAll() { renderFrames(); renderModelPart(); renderEnd(); renderGrid(); }
 
 function renderFrames() {
-  $('[data-frames]', root).innerHTML = String(h`${frames.map((f) => h`<button class="tile ph media${selected === f.id ? ' sel' : ''}" data-frame="${f.id}" style="aspect-ratio:${f.width}/${f.height}" title="${f.width}×${f.height}"><img src="${f.thumb}" alt="" loading="lazy"></button>`)}
+  put($('[data-frames]', root), h`${frames.map((f) => h`<button class="tile ph media${selected === f.id ? ' sel' : ''}" data-frame="${f.id}" style="aspect-ratio:${f.width}/${f.height}" title="${f.width}×${f.height}"><img src="${f.thumb}" alt="" loading="lazy"></button>`)}
     <button class="none${selected === 'none' ? ' sel' : ''}" data-frame="none">不用<br>首帧</button>`);
 }
 
@@ -319,10 +319,10 @@ function renderGrid() {
   const failed = recent(20).filter((j) => j.kind === 'video' && j.status === 'failed' && !dismissed.has(j.id));
   const grid = $('[data-grid]', root);
   if (!live.length && !failed.length && !feed.items.length && feed.done) {
-    grid.innerHTML = String(h`<p class="note results-empty" style="grid-column:1/-1">做好的视频会出现在这里，也会存进图库。</p>`);
+    put(grid, h`<p class="note results-empty" style="grid-column:1/-1">做好的视频会出现在这里，也会存进图库。</p>`);
     return;
   }
-  grid.innerHTML = String(h`${live.map(runTile)}${failed.map(failTile)}${feed.items.map(doneTile)}`);
+  put(grid, h`${live.map(runTile)}${failed.map(failTile)}${feed.items.map(doneTile)}`);
 }
 
 function renderLive() {
@@ -407,7 +407,7 @@ async function onClick(e) {
   if (act === 'fav') { const rr = await api('PATCH', `/api/assets/${asset.id}`, { favorite: !asset.favorite }); Object.assign(asset, rr.asset); renderGrid(); }
   if (act === 'menu') {
     openMenu(t.closest('[data-act]'), [
-      { label: '下载', onClick: () => { const a = document.createElement('a'); a.href = `${asset.url}?download=1`; a.download = ''; a.click(); } },
+      { label: '下载', onClick: () => download(`${asset.url}?download=1`) },
       { label: '在图库里看', onClick: () => go('library', asset.id) },
       { label: '删除', danger: true, onClick: async () => { if (await confirmDelete(asset)) await api('DELETE', `/api/assets/${asset.id}`); } },
     ], { align: 'right' });

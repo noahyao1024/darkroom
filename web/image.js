@@ -1,5 +1,5 @@
 // 图片 (design §3.3): prompt, prompt writer, sizes, count, advanced, results grid.
-import { $, h, raw, api, ICON, ring, about, spoken, clock, leftText, jobError, autoGrow } from './util.js';
+import { $, h, raw, put, api, ICON, ring, about, spoken, clock, leftText, download, jobError, autoGrow } from './util.js';
 import { on, active, recent, localQueue, queueEtas, imageRemaining, imageFraction, startsIn, isRemote } from './store.js';
 import { toast, openMenu } from './ui.js';
 import { go, takeHandoff } from './nav.js';
@@ -242,10 +242,10 @@ function renderGrid() {
   const failed = recent(20).filter((j) => j.kind === 'image' && j.status === 'failed' && !dismissed.has(j.id));
   const grid = $('[data-grid]', root);
   if (!live.length && !failed.length && !feed.items.length && feed.done) {
-    grid.innerHTML = String(h`<p class="note results-empty" style="grid-column:1/-1">出好的图会出现在这里，也会存进图库。</p>`);
+    put(grid, h`<p class="note results-empty" style="grid-column:1/-1">出好的图会出现在这里，也会存进图库。</p>`);
     return;
   }
-  grid.innerHTML = String(h`${live.map((j) => runTile(j, etas))}${failed.map(failTile)}${feed.items.map(doneTile)}`);
+  put(grid, h`${live.map((j) => runTile(j, etas))}${failed.map(failTile)}${feed.items.map(doneTile)}`);
 }
 
 /** Every second: only the running/queued tiles change. */
@@ -322,7 +322,7 @@ async function onClick(e) {
   if (act === 'reuse') applyParams(asset);
   if (act === 'menu') {
     openMenu(t.closest('[data-act]'), [
-      { label: '下载', onClick: () => { const a = document.createElement('a'); a.href = `${asset.url}?download=1`; a.download = ''; a.click(); } },
+      { label: '下载', onClick: () => download(`${asset.url}?download=1`) },
       { label: '删除', danger: true, onClick: async () => {
         if (!await confirmDelete(asset)) return;
         await api('DELETE', `/api/assets/${asset.id}`);
