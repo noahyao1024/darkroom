@@ -1,6 +1,6 @@
 // 发布 (design §13): creator posts prepared from the library and published manually.
 // Nothing here connects to any third-party publishing platform.
-import { $, $$, h, raw, api, ICON, money, debounce, autoGrow, jobError } from './util.js';
+import { $, $$, h, raw, api, ICON, money, debounce, autoGrow, jobError, download as downloadFile } from './util.js';
 import { S, on } from './store.js';
 import { toast, confirmBox, promptBox, openDialog } from './ui.js';
 import { go, handoff } from './nav.js';
@@ -542,12 +542,7 @@ async function download() {
   let ex;
   try { ex = await fresh(); } catch (e) { toast(e.message, true); return; }
   for (const f of ex.files) {
-    const a = document.createElement('a');
-    a.href = f.url;
-    a.download = f.filename;
-    document.body.append(a);
-    a.click();
-    a.remove();
+    downloadFile(f.url, f.filename);
     await new Promise((r) => setTimeout(r, 450));
   }
   toast(`开始下载 ${ex.files.length} 个文件`);

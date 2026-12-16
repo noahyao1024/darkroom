@@ -235,7 +235,9 @@ export function createServer(app) {
     });
     const onEvent = ({ type, data }) => write(type, data);
     bus.on('event', onEvent);
-    const ping = setInterval(() => res.write(': ping\n\n'), 25000);
+    // A real event, not a comment line (the page cannot see those): the page counts on hearing
+    // something this often and opens a new stream after a longer silence (design §4).
+    const ping = setInterval(() => write('ping', { now: Date.now() }), app.cfg.pingMs);
     const client = { end: () => res.end() };
     sseClients.add(client);
     // Cloudflare Access mode: the stream ends with the token it was opened with; the page reconnects with a new one.
