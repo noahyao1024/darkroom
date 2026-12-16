@@ -13,7 +13,8 @@ import * as settings from './settings.js';
 const modules = { write, image, video, library, publish, settings };
 let pointerDown = false;
 addEventListener('pointerdown', () => { pointerDown = true; }, true);
-addEventListener('pointerup', () => { pointerDown = false; setTimeout(refreshLive, 0); }, true);
+// A touch that turns into a scroll ends with pointercancel and never gets its pointerup.
+for (const type of ['pointerup', 'pointercancel']) addEventListener(type, () => { pointerDown = false; setTimeout(refreshLive, 0); }, true);
 
 // ── shell ────────────────────────────────────────────────────────────────
 function buildShell() {
