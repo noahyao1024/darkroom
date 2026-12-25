@@ -1,5 +1,5 @@
 // One asset in full: player or picture, actions, source chain, posts it is in, info (design §3.3, §3.5, §13.3).
-import { $, h, raw, api, money, spoken, when, secs, ICON } from './util.js';
+import { $, h, raw, api, money, spoken, when, secs, ICON, providerName } from './util.js';
 import { confirmBox, toast, openDialog } from './ui.js';
 import { go } from './nav.js';
 
@@ -10,7 +10,7 @@ export async function loadDetail(id) {
 function params(a) {
   const p = a.params || {};
   if (a.kind === 'image') return `${a.width}×${a.height} · ${p.steps} 步 · 种子 ${p.seed}`;
-  const priv = p.privacy === 'private' ? '不留存' : p.privacy ? '匿名转发' : '';
+  const priv = { private: '不留存', anonymized: '匿名转发' }[p.privacy] || '';
   return [`${secs(p.duration)} 秒`, p.resolution, p.model_name, priv].filter(Boolean).join(' · ');
 }
 
@@ -31,8 +31,15 @@ export function infoHtml(a) {
   const rows = [];
   rows.push(h`<dt>${a.kind === 'image' ? '提示词' : '动作'}</dt><dd class="mono">${a.prompt || '—'}</dd>`);
   rows.push(h`<dt>参数</dt><dd>${params(a)}</dd>`);
-  if (a.kind === 'video') rows.push(h`<dt>花费</dt><dd>${a.cost_usd !== null && a.cost_usd !== undefined ? `${money(a.cost_usd)} · Venice` : '已退款 · Venice'}</dd>`);
-  else rows.push(h`<dt>花费</dt><dd>本机，不花钱</dd>`);
+  if (a.kind === 'video') {
+    const name = providerName(p.provider);
+    rows.push(h`<dt>花费</dt><dd>${a.cost_usd !== null && a.cost_usd !== undefined ? `${money(a.cost_usd)} · ${name}` : `已退款 · ${name}`}</dd>`);
+    // The provider kept its own copy of the clip (design §5.4): until when, or that it is gone by now.
+    if (p.remote_expires_at) {
+      const d = new Date(p.remote_expires_at);
+      rows.push(h`<dt>云端副本</dt><dd>${p.remote_expires_at > Date.now() ? `${name} 上还有一份，${d.getMonth() + 1}月${d.getDate()}日到期后由它删除` : `${name} 上的那份已经到期删除`}</dd>`);
+    }
+  } else rows.push(h`<dt>花费</dt><dd>本机，不花钱</dd>`);
   rows.push(h`<dt>时间</dt><dd>${when(a.created_at)}${p.elapsed_ms ? ` · 用时 ${spoken(p.elapsed_ms)}` : ''}</dd>`);
   return h`<dl class="kv">${rows}</dl>`;
 }
