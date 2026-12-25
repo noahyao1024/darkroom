@@ -1,7 +1,7 @@
 {
   "name": "darkroom",
   "version": "0.1.0",
-  "description": "Local-first creative studio on Apple Silicon: local LLM writing, local mflux image generation, Venice cloud video, and manual post scheduling. Zero npm dependencies.",
+  "description": "Local-first creative studio on Apple Silicon: local LLM writing, local mflux image generation, cloud video (Venice or OpenUncensored), and manual post scheduling. Zero npm dependencies.",
   "license": "MIT",
   "type": "module",
   "engines": {

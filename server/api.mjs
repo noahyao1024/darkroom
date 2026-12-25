@@ -9,6 +9,7 @@ import { thumbPath } from './media.mjs';
 import { HttpError, monthStart } from './util.mjs';
 import { log } from './log.mjs';
 import { PUBLIC_PASSWORD_MIN } from './auth.mjs';
+import { publicInfo } from './video/provider.mjs';
 import * as setup from './setup.mjs';
 import crypto from 'node:crypto';
 
@@ -210,13 +211,14 @@ route('GET', '/api/images/estimate', ({ app, query }) => {
 
 // ── video ───────────────────────────────────────────────────────────────
 async function catalog(app, force) {
-  try { return await app.provider.listModels({ force }); } catch { throw new HttpError(502, 'catalog_unavailable', '暂时拿不到 Venice 的模型目录。'); }
+  try { return await app.provider.listModels({ force }); } catch { throw new HttpError(502, 'catalog_unavailable', `暂时拿不到 ${app.provider.info.name} 的模型目录。`); }
 }
 
 route('GET', '/api/video/models', async ({ app, query }) => {
   const c = await catalog(app, query.get('force') === '1');
   const s = app.settings();
-  return { fetched_at: c.fetched_at, models: c.models, defaults: { i2v: s.video_model, t2v: s.video_model_t2v, duration: s.video_duration, resolution: s.video_resolution } };
+  // `provider`: whose models these are. A page that still holds another provider's list drops it (design §5.4).
+  return { provider: app.provider.id, fetched_at: c.fetched_at, models: c.models, defaults: { i2v: s.video_model, t2v: s.video_model_t2v, duration: s.video_duration, resolution: s.video_resolution } };
 });
 
 route('POST', '/api/video/quote', async ({ app, body }) => {
@@ -229,7 +231,13 @@ route('POST', '/api/video/quote', async ({ app, body }) => {
 });
 
 route('POST', '/api/videos', async ({ app, body }) => {
-  need(app.secrets.keyStatus().set, 'no_key', '还没有填 Venice 的 API key。');
+  // The page says which service it showed the price and the notice for. One left open across a switch
+  // (or older than the choice, which never says) does not get to submit under the other's words (design §5.4).
+  const said = body.provider;
+  if (said !== undefined ? said !== app.provider.id : app.provider.id !== 'venice') {
+    throw new HttpError(409, 'provider_changed', `视频服务现在是 ${app.provider.info.name}，这个页面还是之前的。刷新页面后再生成。`);
+  }
+  need(app.videoKey().set, 'no_key', `还没有填 ${app.provider.info.name} 的 API key。`);
   const prompt = String(body.prompt || '').trim();
   need(prompt, 'empty', '先写动作描述。');
   guard(prompt);
@@ -268,6 +276,8 @@ route('POST', '/api/videos', async ({ app, body }) => {
   const job = app.queues.enqueue({
     lane: 'cloud', kind: 'video', quote_usd: quote,
     params: {
+      // Which service it goes to stays with the job: it is polled there whatever is active later (design §5.4).
+      provider: app.provider.id,
       model: model.id, model_name: model.name, privacy: model.privacy, model_type: model.model_type, model_snapshot: model,
       prompt, duration: body.duration, resolution: model.resolutions.length ? body.resolution : null, audio, aspect_ratio,
       asset_id: frame?.id || null,
@@ -282,7 +292,11 @@ route('GET', '/api/jobs', ({ app }) => ({ active: app.store.activeJobs().map(app
 route('DELETE', '/api/jobs/:id', ({ app, params }) => {
   const r = app.queues.cancel(params.id);
   if (r.error === 'not_found') throw new HttpError(404, 'not_found');
-  if (r.error === 'paid') throw new HttpError(409, 'paid', '云端任务已经付费，不能取消。');
+  if (r.error === 'paid') {
+    // Venice has taken the money by now; a provider that charges on completion has not, but has no cancel either.
+    const later = app.providers.of(app.store.getJob(params.id)?.params?.provider)?.info.charge === 'on_completion';
+    throw new HttpError(409, 'paid', later ? '云端任务已经提交，不能取消。' : '云端任务已经付费，不能取消。');
+  }
   if (r.error) throw new HttpError(409, r.error);
   return { job: app.publicJob(r.job) };
 });
@@ -547,7 +561,12 @@ function settingsView(app, ctx) {
   const id = ctx.access?.identity;
   return {
     settings: app.settings(),
-    venice_key: app.secrets.keyStatus(),
+    // The active provider and its key. `venice_key` is what older pages and scripts read.
+    video_provider: publicInfo(app.provider.info),
+    video_key: app.videoKey(),
+    venice_key: app.secrets.keyStatus('venice_key'),
+    // A key kept for a provider that is not in use: shown so it can be cleared (design §5.4).
+    other_video_keys: app.providers.list.filter((p) => p !== app.provider && app.videoKey(p).set).map((p) => ({ id: p.id, name: p.info.name, ...app.videoKey(p) })),
     password_set: app.auth.passwordSet(),
     local: ctx.local,
     lan_url: `http://${app.lanName()}:${app.cfg.port}`,
@@ -576,7 +595,7 @@ route('PUT', '/api/settings', async ({ app, body, ...ctx }) => {
     set('budget_usd', Math.round(v * 100) / 100);
   }
   for (const k of ['video_model', 'video_model_t2v', 'video_duration', 'video_resolution', 'text_model']) {
-    if (typeof body[k] === 'string' && body[k].length < 200) set(k, body[k]);
+    if (typeof body[k] === 'string' && body[k].length < 200) set(app.settingKey(k), body[k]);
   }
   if ('temperature' in body) {
     const v = Number(body.temperature);
@@ -619,31 +638,78 @@ route('PUT', '/api/settings/password', ({ app, req, body, ...ctx }) => {
   return settingsView(app, ctx);
 }, { password: true });
 
-route('PUT', '/api/settings/venice-key', ({ app, body, ...ctx }) => {
+// The video key (design §5.4). `/api/settings/video-key` is the active provider's; `provider` in the
+// body names another one, which is how a key left behind by a switch gets cleared.
+// `/api/settings/venice-key` is the same thing for Venice, under the address it has always had.
+function providerNamed(app, id) {
+  if (id === undefined || id === null) return app.provider;
+  const p = typeof id === 'string' ? app.providers.list.find((x) => x.id === id) : null;
+  need(p, 'bad_provider', '没有这个视频服务。');
+  return p;
+}
+
+function saveVideoKey(app, ctx, body, provider) {
   if (!app.auth.publicMode) localOnly(ctx);
   const key = String(body.key || '').trim();
   need(/^[\x21-\x7e]{10,300}$/.test(key), 'bad_key', '这不像一个 API key。');
+  // A key that says whose it is only goes where it belongs: saving it elsewhere would send it to the wrong service.
+  const { name, key_prefix: prefix } = provider.info;
+  const owner = app.providers.list.find((p) => p.info.key_prefix && key.startsWith(p.info.key_prefix));
+  if (owner && owner !== provider) throw new HttpError(400, 'wrong_provider_key', `这是 ${owner.info.name} 的 key（${owner.info.key_prefix} 开头），这里要的是 ${name} 的。`);
+  if (prefix) need(key.startsWith(prefix), 'wrong_provider_key', `${name} 的 key 以 ${prefix} 开头，这个不是。`);
   mayChangeSecrets(app, ctx, body);
-  app.secrets.update({ venice_key: key });
-  log('venice_key_saved', {});
+  app.secrets.update({ [provider.info.secret]: key });
+  log('video_key_saved', { provider: provider.id });
   app.pushState();
-  return { venice_key: app.secrets.keyStatus() };
+}
+
+function clearVideoKey(app, ctx, body, provider) {
+  mayChangeSecrets(app, ctx, body);
+  // The key of a provider that is not in use cannot be put back from the page. While clips are still
+  // being collected from it, it stays: without it they could not be fetched (design §5.4).
+  if (provider !== app.provider) {
+    const waiting = app.store.activeJobs().filter((j) => j.kind === 'video' && (j.params?.provider || 'venice') === provider.id).length;
+    if (waiting) throw new HttpError(409, 'key_in_use', `还有 ${waiting} 段交给 ${provider.info.name} 的视频没有取回，要用这个 key。等它们结束再清除。`);
+  }
+  app.secrets.update({ [provider.info.secret]: undefined });
+  log('video_key_cleared', { provider: provider.id });
+  app.pushState();
+}
+
+async function testVideoKey(app, provider) {
+  const key = app.secrets.key(provider.info.secret);
+  need(key, 'no_key', '还没有填 key。');
+  const r = await provider.testKey(key);
+  return { ok: r.ok, code: r.code || null, ...(typeof r.remaining_usd === 'number' ? { remaining_usd: r.remaining_usd } : {}) };
+}
+
+const keyView = (app, provider) => ({ provider: provider.id, video_key: app.videoKey(provider) });
+
+route('PUT', '/api/settings/video-key', ({ app, body, ...ctx }) => {
+  const provider = providerNamed(app, body.provider);
+  saveVideoKey(app, ctx, body, provider);
+  return keyView(app, provider);
+});
+
+route('DELETE', '/api/settings/video-key', ({ app, body, ...ctx }) => {
+  const provider = providerNamed(app, body.provider);
+  clearVideoKey(app, ctx, body, provider);
+  return keyView(app, provider);
+});
+
+route('POST', '/api/settings/video-key/test', ({ app, body }) => testVideoKey(app, providerNamed(app, body.provider)));
+
+route('PUT', '/api/settings/venice-key', ({ app, body, ...ctx }) => {
+  saveVideoKey(app, ctx, body, app.providers.of('venice'));
+  return { venice_key: app.secrets.keyStatus('venice_key') };
 });
 
 route('DELETE', '/api/settings/venice-key', ({ app, body, ...ctx }) => {
-  mayChangeSecrets(app, ctx, body);
-  app.secrets.update({ venice_key: undefined });
-  log('venice_key_cleared', {});
-  app.pushState();
-  return { venice_key: app.secrets.keyStatus() };
+  clearVideoKey(app, ctx, body, app.providers.of('venice'));
+  return { venice_key: app.secrets.keyStatus('venice_key') };
 });
 
-route('POST', '/api/settings/venice-key/test', async ({ app }) => {
-  const key = app.secrets.veniceKey();
-  need(key, 'no_key', '还没有填 key。');
-  const r = await app.provider.testKey(key);
-  return { ok: r.ok, code: r.code || null };
-});
+route('POST', '/api/settings/venice-key/test', ({ app }) => testVideoKey(app, app.providers.of('venice')));
 
 route('GET', '/api/text/models', async ({ app }) => {
   // Remote mode: the gateway lists the picture model too; it is not a text model (design §14.3).

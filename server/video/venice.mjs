@@ -1,5 +1,19 @@
 // Venice video API (design §5.3). Catalog and quote need no key; queue/retrieve/complete do.
-import { ProviderError } from './provider.mjs';
+import { ProviderError } from './error.mjs';
+
+export const VENICE = {
+  id: 'venice',
+  name: 'Venice',
+  secret: 'venice_key',
+  key_prefix: null,
+  text_to_video: true,
+  // The remote copy is deleted once the file is on disk.
+  remote_delete: true,
+  retention_days: null,
+  // Charged when the job is queued; a rejection is refunded.
+  charge: 'on_submit',
+  defaults: { video_model: 'minimax-h3-max-turbo-image-to-video', video_model_t2v: 'minimax-h3-max-turbo-text-to-video', video_duration: '5s', video_resolution: '768P' },
+};
 
 const HOUR = 3600_000;
 const EXCLUDE = /reference-to-video|multi-angle/;
@@ -123,6 +137,9 @@ export function createVenice({ baseUrl, getKey, fetch: fetchImpl = globalThis.fe
   }
 
   return {
+    id: VENICE.id,
+    info: VENICE,
+
     async listModels({ force = false } = {}) {
       if (!force && cache && Date.now() - cache.fetched_at < HOUR) return cache;
       inflight ||= fetchModels().then((c) => { cache = c; return c; }).finally(() => { inflight = null; });
