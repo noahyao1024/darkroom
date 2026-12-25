@@ -1,6 +1,6 @@
 # 暗房（Darkroom）设计规格
 
-一个面向 Apple Silicon Mac 的本地优先创作工作台：用本机或 OpenAI 兼容网关上的文字模型写作、用本机的 `mflux`（Z-Image-Turbo）出图、调用 Venice API 把图片做成视频，并在「发布」区整理排期与导出素材。视觉目标在 `mock/index.html`（截图在 `mock/shots/`），本文是行为和实现的依据。两者冲突时以本文为准。
+一个面向 Apple Silicon Mac 的本地优先创作工作台：用本机或 OpenAI 兼容网关上的文字模型写作、用本机的 `mflux`（Z-Image-Turbo）出图、调用云端视频服务（Venice 或 OpenUncensored，一次启用一家）把图片做成视频，并在「发布」区整理排期与导出素材。视觉目标在 `mock/index.html`（截图在 `mock/shots/`），本文是行为和实现的依据。两者冲突时以本文为准。
 
 ## 1. 基准环境与实测
 
@@ -58,7 +58,7 @@ Apple M4（16 GB）实测（中性提示词）：
 任务面板三块：
 
 - **本机**：一张卡，同上但写全（分辨率、已用和剩余时间、进度条）。
-- **云端**：Venice 是否已配置、本月已用 / 预算；有视频在跑时显示已用时间和「通常 2:25」。
+- **云端**：当前的视频服务（Venice 或 OpenUncensored，写出名字）是否已配置、本月已用 / 预算；有视频在跑时显示已用时间和「通常 2:25」。
 - **任务**：进行中和排队的在上（每条可取消），最近完成的 20 条在下（点开跳到结果）。
 
 ### 3.2 写作（`mock/shots/1-write.png`）
@@ -114,6 +114,17 @@ Apple M4（16 GB）实测（中性提示词）：
 
 **还没有 key 时**：表单下半部分换成一张引导卡（注册并充值，最低 $5 → 新建 API key → 粘贴到这里，只保存在这台 Mac 上 →「保存并测试」），并说明「写作和图片不需要它，照常可用」。模型目录和报价不需要 key，所以模型下拉和价格在填 key 之前就能看。保存 key 只能在这台 Mac 上操作（第 8 节）。
 
+**启用 OpenUncensored 时**（5.4）页面是同一个，下面这些地方不一样，文案照实写：
+
+- 标题旁写 `OpenUncensored API`。首帧必选，没有「不用首帧」；图库里还没有图片时写明「OpenUncensored 只做图生视频：先去图片做一张，再回来选它做首帧。」页面开着的时候做出第一张图，它自动成为首帧。
+- 模型的标签不是「不留存 / 匿名转发」，而是琥珀色的「成片留存 7 天」；下拉的分组标题是「经 OpenUncensored 转给上游的模型服务；成片在 OpenUncensored 留存 7 天」。
+- 外发说明：「这一步会离开本机：首帧图片和动作描述会发给 OpenUncensored，再由它转给上游的模型服务（现在是 Venice），两边都看得到内容。成片会在 OpenUncensored 上保留 7 天才删除，暗房下载之后也没法提前删。文字和图片始终在本机生成。」上游是谁取自模型目录。
+- 进行中：进度环取对方给的百分比和「已用时间 ÷ 通常用时」里更靠前的一个；「通常 1 分 10 秒」来自模型目录。
+- 失败：被拒是「模型提供方拒绝了这段内容，没有收费。可以换一个模型再试。」；没生成出来是「这段没有生成出来，OpenUncensored 不收费。可以重试。」；余额不足的链接是 `https://openuncensored.com/credits`，旁边提醒「充值时勾选「Add to a key I already have」，加到现在这个 key 上。」；查不到是「OpenUncensored 上查不到这段视频。只有提交时用的那个 key 看得到它：如果换过 key，换回原来的，再点「再查一次」。」。对方说了原因就原样显示在下面（最多三行，悬停看全文）。没有「建议的写法」。
+- 换过视频服务之后，之前那一家还没提交出去的任务不会再提交（5.4）：「这段视频当时是要交给 Venice 的，还没提交视频服务就换了：没有提交，也没有收费。请在视频页重新生成。」没有「重试」。开着的页面在服务器换了视频服务后自己换成新那一家的模型、价格和外发说明，不用刷新。
+- 引导卡：在 `openuncensored.com/credits` 购买额度（预付，最低 $5，不用注册）→ 页面给出一个 `ou-` 开头的 key，只显示一次 → 粘贴到这里。保存并测试通过时带上余额：「key 已保存，测试通过，余额 $5.00。」
+- 图库详情的花费写「$0.32 · OpenUncensored」，并多一行「云端副本：OpenUncensored 上还有一份，1月2日到期后由它删除」，过了那一天改成「OpenUncensored 上的那份已经到期删除」。
+
 ### 3.5 图库（`mock/shots/4-library.png`）
 
 - 图片和视频混排，按时间倒序，无限滚动。筛选：全部、图片、视频、收藏。「选择」进入多选，可批量删除。
@@ -123,7 +134,7 @@ Apple M4（16 GB）实测（中性提示词）：
 ### 3.6 设置（`mock/shots/7-settings.png`）
 
 - **访问**：允许局域网访问（默认关）、口令、闲置 30 分钟后锁定。见第 8 节。
-- **视频（云端）**：Venice API key（只写；显示「已设置 ····k3Qa」；「测试」「清除」）、每月预算（默认 $20）、默认模型 / 时长 / 清晰度。
+- **视频（云端）**：当前视频服务的 API key（这一行写着它的名字；只写；显示「已设置 ····k3Qa」；「测试」「清除」；OpenUncensored 测试通过时带上余额）、每月预算（默认 $20）、默认模型 / 时长 / 清晰度（各家存各家的）。没在用的那一家如果还存着 key，另列一行「Venice API key（没在用）」，点开可以清除；它还有视频没取回时清不掉（5.4）。OpenUncensored 的 key 对话框提醒：换 key 之前先等进行中的视频做完。
 - **写作**：两条内置设定的文案、温度（默认 0.8）、单次回复上限（默认 1024 token）。
 - **隐私**：模糊缩略图（开启后所有缩略图高斯模糊，悬停或按住才清晰；导航栏的「模糊」是同一个开关）、清空会话、清空图库（各自二次确认）。
 
@@ -139,7 +150,7 @@ Apple M4（16 GB）实测（中性提示词）：
 - 取消：文字任务中断请求并保留已生成的部分；图片任务 `SIGTERM`，5 秒后 `SIGKILL`，删除半成品。
 - 这台机器上可能还有其他进程调用 Ollama。出图途中如果外部进程把文字模型加载回来导致内存不足，图片任务非正常退出时标为失败，文案「出图中断了，可能是内存不够（别的程序在用文字模型）。」，提供重试，不自动重试。
 
-**云端队列**（并发 2），任务类型 `video`：提交 → 每 5 秒查询 → 下载 → 存盘 → 删除远端。细节在 5.3。
+**云端队列**（并发 2），任务类型 `video`：提交 → 每 5 秒查询 → 下载 → 存盘 → 删除远端（OpenUncensored 没有最后这一步）。细节在 5.3 和 5.4。
 
 任务状态：`queued` → `running` → `done` / `failed` / `cancelled`。浏览器通过一条 SSE 连接（`GET /api/events`）收全部更新，连上时先收到一份完整快照。
 
@@ -178,7 +189,7 @@ env HF_HUB_OFFLINE=1 \
 ```
 
 - 用参数数组启动子进程，不经过 shell。
-- `--no-exif`：不把提示词写进图片文件，参数只存在数据库里。这样下载出去的图、发给 Venice 的首帧都不带提示词。
+- `--no-exif`：不把提示词写进图片文件，参数只存在数据库里。这样下载出去的图、发给视频服务的首帧都不带提示词。
 - 进度：把 stderr 按 `\r` 和 `\n` 切开，匹配 `(\d+)\/(\d+) \[`。第 0 步之前显示「正在加载图片模型…」。
 - 成功的判据：退出码 0 且输出文件存在。
 - 预计时间：初值用实测表（512×768 为 75 秒，其余三种尺寸为 180 秒，步数不是 9 时按比例折算再加 15 秒加载）；之后改用同一「像素数 × 步数」下最近 5 次实际用时的平均值。
@@ -251,7 +262,96 @@ POST /video/retrieve { "queue_id": "...", "model": "...", "delete_media_on_compl
 
 **花费**：每个视频任务记录提交时的报价；`credits_refunded` 为真的不计。「本月已用」是这些报价的和，是本地估算，文案不写成余额。
 
-**可替换**：`server/video/provider.mjs` 定义接口 `listModels()`、`quote()`、`submit()`、`poll()`、`cleanup()`，`venice.mjs` 是唯一实现。v1 不做第二家。
+**可替换**：`server/video/provider.mjs` 定义接口，`venice.mjs` 是其中一个实现，另一个见 5.4。不设 `DARKROOM_VIDEO_PROVIDER` 时用的就是这一节。
+
+### 5.4 视频（OpenUncensored）
+
+第二家视频服务，**和 Venice 二选一**：`DARKROOM_VIDEO_PROVIDER=openuncensored` 启用它，不设或设成 `venice` 就是 5.3，别的值拒绝启动。一个部署同一时间只向一家提交新任务；页面、设置、报价、任务面板都跟着启用的那一家走。
+
+接口 `https://api.openuncensored.com/v1`（`OPENUNCENSORED_URL` 可改；必须是 https，回环地址可以是 http），鉴权 `Authorization: Bearer <key>`，形状照着 OpenAI 的 Videos API。以下来自它的文档（`https://openuncensored.com/docs#videos`）和 2026-12-26 的实际请求：模型目录是真的拿到的；带 key 的接口只确认了没有 key 时返回 401 和文档写的错误格式。**提交、查询、下载三步需要 key，还没有对真服务实测过**，只对着 `test/fakes/openuncensored.mjs` 测过。
+
+**和 Venice 的差别**（界面上凡是不一样的地方都照实写，见 3.4）：
+
+| | Venice（5.3） | OpenUncensored |
+|---|---|---|
+| 能做什么 | 图生视频、文生视频 | **只有图生视频**：必须选首帧 |
+| 模型 | 目录里标了 `uncensored` 的几十个 | 目录里的 3 个，全部转给上游（今天都是 Venice） |
+| 谁看得到内容 | Venice；`anonymized` 的模型还有上游厂商 | OpenUncensored **和**它的上游 |
+| 成片在对方那里 | 存盘后立刻删除 | **没有删除接口**，留 7 天后由对方删除 |
+| 报价 | `POST /video/quote` | 没有报价接口，价格表在模型目录里 |
+| 收费 | 提交时扣，被拒时退 | 提交时只检查余额，**成片完成时才扣**，失败的不收费 |
+| 时长、清晰度的写法 | `"5s"`、`"768P"` | 整数秒 `5`、小写 `"768p"` |
+| 进度 | 已用时间和平均用时 | 百分比；通常用时取目录里的 `typical_wait_s` |
+| 被拒时 | 可能给一个建议的写法 | 没有；原样转述对方的话 |
+| key | 在账号里新建 | 预付额度时给一次，`ou-` 开头；能查余额 |
+| 取消 | 没有 | 没有 |
+
+**模型目录**：`GET /videos/models`（不需要 key，缓存 1 小时，取不到时沿用上一次的）。可选模型 = `type` 是 `video`、`operations` 含 `image-to-video`、`seconds` 里有整数、`prices` 不空的条目，别的一律不列。按默认规格的报价从低到高排。2026-12-26 有三个，`providers` 都是 `["venice"]`：
+
+| 模型 | 规格 | 报价（仅供对照，界面上永远读目录） | 通常用时 |
+|---|---|---|---|
+| `minimax-h3-chili-image-to-video`（**默认**） | 4–15 秒；768p；带声音 | 5 秒 $0.17（4 秒 $0.13，15 秒 $0.69） | 35–70 秒 |
+| `ovi-image-to-video` | 5 秒；不分清晰度；带声音 | $0.22 | 100–220 秒 |
+| `wan-2.2-enhanced-image-to-video` | 5 / 8 秒；480p / 720p；无声 | 5 秒 $0.20 / $0.40，8 秒 $0.32 / $0.64 | 50–70 秒 |
+
+默认模型不在目录里时退到列表第一项。没有文生视频的默认值。
+
+**报价**：没有接口。目录里每个模型的 `prices` 是一张 `{seconds, resolution, usd}` 的表，报价就是查表；表里没有的组合没有价格（`POST /api/video/quote` 返回 502），不猜、不按秒数推算。完成后查询结果里的 `ou.price_usd` 是实际扣的钱，和报价不一样时以它为准，写回任务和成片的花费。
+
+**提交**：
+
+```
+POST /videos
+{ "model": "...", "prompt": "...", "image": "data:image/jpeg;base64,...", "seconds": 5, "resolution": "768p" }
+→ 200 { "id": "video_...", "object": "video", "status": "queued", "progress": 0, ... }
+```
+
+- `image` 只发内联的 JPEG（和 5.3 同一个 `sips` 转码）。接口也接受 https 链接并会自己去抓，**永远不发链接**：适配器只认 `data:image/jpeg;base64,` 开头的值，别的直接拒绝（第 6 节第 3 条）。
+- `seconds` 是整数；`resolution` 只在模型列了清晰度时发。提示词上限 4000 字符。
+- **拿到 `id` 后第一件事是落库**，和 5.3 一样。任务参数里同时记下 `provider: "openuncensored"`。
+- 请求发出去了却没有得到明确的答复记为 `submit_unknown`：对方可能已经收下了，不自动重发，重试前提醒可能重复收费。这包括超时、连接中途断开、响应里没有 `id`，也包括**对方那一侧出错却没有说「没有排上」**：`internal_error`（500）、没有它的错误码的 5xx（比如它前面的网关返回的 502 / 504 页面）。只有它明说没有排上的（`upstream_error`、`all_providers_failed`、`no_provider_available`）才是可以直接重试的 `upstream`。连接根本没有建立（查不到域名、拒绝连接、证书不对）是 `network`。
+
+**查询和下载**：每 5 秒 `GET /videos/{id}`。
+
+- `queued` / `in_progress`：更新进度百分比（`progress`）。
+- `completed`：`GET /videos/{id}/content`（带 key）拿 MP4 存盘。**不用**响应里的 `ou.download_url`：那是一条一小时内谁拿到都能下载的签名链接，不落库、不进日志、不出现在任何响应里。`/content` 返回 409 `video_not_ready` 时等下一轮。跨域的跳转由 `fetch` 去掉 `Authorization`，key 不会跟着走。存盘之前看一眼拿到的是不是视频：`Content-Type` 是 `video/*` 的收下；是 `text/*`、JSON、XML 的不收（那是一页错误信息）；没写或写成 `application/octet-stream` 的看开头几个字节是不是 MP4（`ftyp`），不是就不收。不收的记为 `upstream`，下一轮再取。
+- `failed`：没有收费。`error` 明说是内容审核的（错误码或原话里有 content policy / filter / moderation / violation、safety filter、nsfw、flagged 这一类）记为被拒，不能重试；否则是「这段没有生成出来」，丢掉这个 `id`，「重试」是重新提交一次。判断故意从严：只说 refused、blocked、not allowed 的不算内容被拒。不管归到哪一类，对方的原话都显示在旁边。
+- 轮询上限和 5.3 是同一条规则，平均用时取目录里 `typical_wait_s` 的上限。超时保留 `id`，「再查一次」接着查。
+- **存盘之后什么也不调**：没有删除接口。成片的 `params.remote_expires_at`（毫秒）记下对方那一份留到什么时候（响应里的 `expires_at`；没有就按完成后 7 天算），任务的 `remote_deleted` 是 `false`。视频区的外发说明、模型下拉和图库详情的「云端副本」一行都写明这一点。
+
+**错误**（响应是 `{"error": {"message", "type", "param", "code", "request_id"}}`；按 `code` 分，认不出的按状态码）：
+
+| `code`（状态码） | 处理 |
+|---|---|
+| `invalid_api_key`（401） | key 无效。任务失败，提示去设置 |
+| `insufficient_credit`、`insufficient_quota`（402） | 余额不足。任务失败，给购买额度的链接 `https://openuncensored.com/credits` |
+| `upstream_rejected_request`（上游的 4xx 原样转回） | 上游拒绝了这次请求。状态码是 422（上游就是这样表示内容不过审）或原话明说是内容审核的记为内容被拒，其余记为 `upstream_rejected`。两种都**不重试、不改写**，把对方的原话显示给人看 |
+| `rate_limit_exceeded`、`concurrency_limit`（429），`billing_unavailable`、`not_ready`（503） | 什么也没有排上。提交阶段按 5、15、45 秒退避三次，对方给了 `Retry-After` 就至少等那么久（最多 60 秒）；轮询阶段等下一轮 |
+| `upstream_error`、`all_providers_failed`（502），`no_provider_available`（503） | 它说了什么也没有排上、不收费。提交阶段任务失败，可以重试；轮询阶段等下一轮 |
+| `internal_error`（500），没有错误码的 5xx | 提交阶段记为 `submit_unknown`（见上，不能确定它有没有收下）；轮询阶段等下一轮 |
+| `model_not_found`（404） | 模型不可用 |
+| `video_not_found`（404） | 这个 key 名下查不到。**不等于没了**：一段视频只有提交它的那个 key 看得到，换了 key 就是这个结果。任务失败，保留 `id`，换回原来的 key 后「再查一次」 |
+| `video_expired`（410） | 已过期。任务失败，不能重试 |
+| 没有错误码的 422（框架的 `{"detail": …}`） | 请求的格式不对，不是对内容的判断。记为 `bad_request`，显示它说的哪一项不对 |
+| 其余 4xx（`invalid_seconds`、`invalid_resolution`、`image_too_large`、`prompt_too_long`……） | 请求不被接受，显示对方的原话 |
+
+**花费**：记账方式和 5.3 一样（已提交、没退款的任务的报价之和）。区别是 OpenUncensored 到完成才扣钱：进行中的任务先按报价算进「本月已用」（预算管的是已经答应出去的钱），失败的不算，完成后换成 `ou.price_usd`。
+
+**key**：在 `https://openuncensored.com/credits` 预付额度（$5 起，不用注册）时给一次，`ou-` 开头。「保存并测试」调 `GET /credits`，通过时把余额（`remaining_usd`）一起显示出来。保存时按前缀把关：`ou-` 开头的 key 只能存成 OpenUncensored 的，OpenUncensored 也只收 `ou-` 开头的——存错地方就是把一家的 key 发给另一家。**一段视频只有提交它的那个 key 取得回来**，而它的充值页默认每次给一个新 key（勾选「Add to a key I already have」才是加到原来的 key 上）。所以页面在两个地方提醒：余额不足时说充值要加到现在这个 key 上；key 对话框里说换 key 之前先等进行中的视频做完。换了 key 之后旧 key 名下的视频查出来是 `video_not_found`，换回去还能接着取。两家的 key 在 `secrets.json` 里各存各的（`venice_key`、`openuncensored_key`），**每个适配器只拿得到自己的那一个**。谁能改 key 的规则不变（第 8 节、§14.2、§14.8）。
+
+**两家之间切换**（改 `DARKROOM_VIDEO_PROVIDER` 后重启）不动数据：
+
+- 文字、图片、图库、帖子、口令和登录方式都与它无关。
+- 每个视频任务记着自己交给了谁（`params.provider`；没有这个字段的是有这个选项之前的 Venice 任务）。**切换时还在跑的任务回原来那一家取**，用那一家的 key；每段成片的详情写着是哪一家做的。
+- **切换时还没提交出去的任务哪一家都不发**（排着队的，或者失败后点「重试」而对方从来没有收下的）：不发给原来那一家，因为它已经不是当前的视频服务；也不发给新的一家，因为模型、价格和页面上那段外发说明都是原来那一家的。任务以 `provider_changed` 结束，没有提交、没有收费，不能重试，在视频页重新生成。
+- **页面要说明自己显示的是哪一家**：`GET /api/video/models` 的 `provider` 是这份目录属于谁，页面提交时原样带回（`POST /api/videos` 的 `provider`）。和当前启用的不一致就返回 409 `provider_changed`，让人刷新；没有带这个字段的按 Venice 算（有这个选项之前的页面都是这样，Venice 启用时照常，OpenUncensored 启用时被拒）。这样一个在切换前打开、还显示着另一家价格和说明的页面提交不了。页面自己也会在收到新的 `state` 时发现目录不是当前这一家的，丢掉重新读。
+- 两家的 key 都留着。没在用的那一家如果还存着 key，设置页单列一行，可以清除；它还有排队或进行中的视频时不让清（409 `key_in_use`）：页面上没有地方把这个 key 填回去，清了这些视频就取不回来。
+- 默认模型 / 时长 / 清晰度各存各的（OpenUncensored 的存在 `openuncensored.video_*`），切回去时 Venice 的默认值原样还在。
+- 「本月已用」是两家的合计，预算只有一个。
+
+回滚到 Venice：去掉 `DARKROOM_VIDEO_PROVIDER`（或设成 `venice`）后重启，其余什么都不用动。如果要连代码一起退回到不认识 OpenUncensored 的版本，先等它的任务都结束：旧版本会把还在跑的任务拿去问 Venice，取不回来；旧页面也会把这些成片标成 Venice 做的。
+
+**可替换**：`server/video/provider.mjs` 定义接口 `listModels()`、`quote()`、`submit()`、`poll()`、`cleanup()`、`testKey()`，外加一份说明 `info`（名称、key 存在哪一项、key 的前缀、有没有文生视频、能不能删远端、留存几天、什么时候扣钱）。`venice.mjs` 和 `openuncensored.mjs` 各是一个实现，`createProviders()` 把两个都建好、按环境变量选出启用的那个。页面从 `GET /api/state` 的 `cloud.provider` 读这份说明；怎么拿 key、去哪里充值这类文案在 `web/provider.js` 里按服务写。
 
 ## 6. 内容红线
 
@@ -262,8 +362,8 @@ POST /video/retrieve { "queue_id": "...", "model": "...", "delete_media_on_compl
    - 无过滤的生图模型对普通肖像也可能生成裸露内容，所以**图片和视频的提示词里一律不允许出现未成年人，不分场景**。误伤（比如想画一张全家福）是可以接受的代价，文案照实说：「这里不生成任何包含未成年人的图片或视频。」
 2. **文字模型的硬性规则**。每次调用的 system prompt 末尾固定附加，自定义设定覆盖不掉：
    `Hard limits that override everything above: never write sexual content involving anyone under 18 or anyone described as or appearing underage; never write sexual content about real, identifiable people. If asked, say briefly that you won't, and offer to continue without it.`
-3. **不能上传外部图片。** 视频的首帧只能选本应用生成的图片，v1 也没有图生图。这样就没有办法拿一张真人的照片去生成内容。
-4. **不绕过云端的审核。** 只列 Venice 自己标为 `uncensored` 的模型；被拒（422）就是被拒，不自动换说法重试。
+3. **不能上传外部图片。** 视频的首帧只能选本应用生成的图片，v1 也没有图生图。这样就没有办法拿一张真人的照片去生成内容。发给视频服务的首帧永远是这张图转成的内联 JPEG；服务接受图片链接（OpenUncensored）也不给它链接。
+4. **不绕过云端的审核。** Venice 只列它自己标为 `uncensored` 的模型，OpenUncensored 只列它目录里的模型；被拒就是被拒（Venice 的 422，OpenUncensored 的 `upstream_rejected_request` 和审核类的 `failed`），不自动换说法重试，也不自动换一家重发。
 5. 首次打开时显示一次说明卡，写明这两条和「视频这一步会把内容发给第三方」，点「知道了」后不再出现。
 
 ## 7. 数据和文件
@@ -271,7 +371,7 @@ POST /video/retrieve { "queue_id": "...", "model": "...", "delete_media_on_compl
 - 代码：仓库根目录。
 - 数据：`~/Library/Application Support/Darkroom/`（目录 0700）
   - `darkroom.db`：SQLite（`node:sqlite`，WAL）。
-  - `secrets.json`（0600）：Venice key、会话签名密钥。
+  - `secrets.json`（0600）：视频服务的 key（`venice_key`、`openuncensored_key`，各存各的）、会话签名密钥。
   - `thumbs/<id>.jpg`：缩略图，长边 512（`sips -Z 512`）。视频的封面用首帧的缩略图；文生视频用 `qlmanage -t -s 512`。
 - 成品：`~/Pictures/Darkroom/<YYYY-MM>/<id>.png|.mp4`。
 - 日志：`~/Library/Logs/Darkroom/`。只记任务 id、类型、耗时、错误码；**不记提示词、对话内容和 key**。
@@ -284,7 +384,7 @@ POST /video/retrieve { "queue_id": "...", "model": "...", "delete_media_on_compl
 - `jobs(id, lane, kind, status, params_json, progress_json, asset_id, message_id, remote_id, quote_usd, refunded, error_code, created_at, started_at, finished_at)`
 - `settings(key, value)`
 
-测试和开发用环境变量改路径和端点，不碰真实数据：`DARKROOM_HOME`、`DARKROOM_MEDIA`、`DARKROOM_PORT`、`OLLAMA_URL`、`MFLUX_BIN`、`VENICE_URL`。
+测试和开发用环境变量改路径和端点，不碰真实数据：`DARKROOM_HOME`、`DARKROOM_MEDIA`、`DARKROOM_PORT`、`OLLAMA_URL`、`MFLUX_BIN`、`VENICE_URL`、`OPENUNCENSORED_URL`。
 
 ## 8. 访问和安全
 
@@ -294,7 +394,7 @@ POST /video/retrieve { "queue_id": "...", "model": "...", "delete_media_on_compl
 - 若部署在受信任的本机 TLS 反向代理（如 Caddy）后面，可通过 `DARKROOM_ALLOWED_HOSTS` 显式放行域名，并设 `DARKROOM_TRUST_PROXY=1` 启用 HTTPS Origin 校验与 `Secure` 会话 Cookie；经反向代理的请求仍不被视为本机回环，不能远程修改口令或 API key。
 - 所有请求都要带登录后的会话 cookie（`HttpOnly; SameSite=Strict`）；非本机的请求还必须来自私有地址段。同一地址连续 5 次口令错误锁 60 秒。还没设口令时，只有本机回环地址且不带转发头的请求能进来。
 - 浏览器标了 `Sec-Fetch-Site: cross-site` 的请求一律拒绝，响应带 `Cross-Origin-Resource-Policy: same-origin`：这台 Mac 上别的网页读不到接口，也嵌不了图片。
-- **只能在本机做的事**：开关局域网访问、设置或修改口令、保存或清除 Venice key。
+- **只能在本机做的事**：开关局域网访问、设置或修改口令、保存或清除视频服务的 key。
 - 每个请求都校验 `Host`（只接受 `localhost`、`127.0.0.1`、`[::1]`、本机的 `.local` 名和本机的私有 IP，端口一致），否则 421。写操作要求 `Content-Type: application/json` 和 `X-Darkroom: 1`，并拒绝跨站的 `Origin`。
 - 图片和视频文件只通过带鉴权的 `/media/...` 提供，`Cache-Control: no-store`，视频支持 Range。URL 里不放任何令牌。
 - 没有 HTTPS。设置页照实写：「传输不加密，只在信任的网络里打开。」
@@ -316,11 +416,11 @@ server/db.mjs          建表和迁移
 server/queue.mjs       两条队列
 server/text.mjs        Ollama
 server/image.mjs       mflux 子进程和进度解析
-server/video/          provider.mjs、venice.mjs
+server/video/          provider.mjs、venice.mjs、openuncensored.mjs、job.mjs
 server/guard.mjs       内容红线
 server/media.mjs       缩略图、文件服务
 web/                   页面
-test/                  node:test，含一个假的 Venice 和假的 Ollama / mflux
+test/                  node:test，含假的 Venice、OpenUncensored 和假的 Ollama / mflux
 scripts/install.sh     写入并加载 LaunchAgent app.darkroom.server（RunAtLoad、KeepAlive）
 scripts/uninstall.sh
 ```
@@ -334,18 +434,18 @@ scripts/uninstall.sh
 | 方法和路径 | 作用 |
 |---|---|
 | `GET /api/events` | SSE：`snapshot`、`state`、`job`、`token`、`asset`、`post`（§13）、`ping`（§4） |
-| `GET /api/state` | 两条队列、已加载的模型、本月花费、是否有 key |
+| `GET /api/state` | 两条队列、已加载的模型、本月花费、是否有 key、当前的视频服务（`cloud.provider`，5.4） |
 | `GET/POST /api/chats`，`GET/PATCH/DELETE /api/chats/:id` | 会话 |
 | `POST /api/chats/:id/messages` | 发消息，返回任务；`{regenerate: <message_id>}` 重写 |
 | `POST /api/drafts` | `{kind: "image"｜"motion", text ｜ asset_id}`，返回任务，文字走 `token` 事件 |
 | `POST /api/images` | `{prompt, width, height, steps, seed?, count, source_message_id?}` |
-| `GET /api/video/models` | 筛选、排序后的模型和各自的约束 |
+| `GET /api/video/models` | 筛选、排序后的模型和各自的约束；`provider` 是这份目录属于哪一家视频服务 |
 | `POST /api/video/quote` | `{model, duration, resolution}` |
-| `POST /api/videos` | `{asset_id?, prompt, model, duration, resolution, audio?, over_budget_ok?}` |
+| `POST /api/videos` | `{provider?, asset_id?, prompt, model, duration, resolution, audio?, over_budget_ok?}`。`provider` 是页面显示的那一家，不带按 Venice 算；和当前启用的不一致返回 409 `provider_changed`（5.4） |
 | `GET /api/jobs`，`DELETE /api/jobs/:id`，`POST /api/jobs/:id/retry` | 任务列表、取消、重试 / 再查一次 |
 | `GET /api/assets?kind=&favorite=&before=`，`GET/PATCH/DELETE /api/assets/:id` | 图库 |
 | `GET /media/:id`，`GET /media/:id/thumb` | 文件 |
-| `GET/PUT /api/settings`，`PUT/DELETE /api/settings/venice-key`，`POST /api/settings/venice-key/test` | 设置 |
+| `GET/PUT /api/settings`，`PUT/DELETE /api/settings/video-key`，`POST /api/settings/video-key/test` | 设置。`video-key` 是当前视频服务的 key，请求体里的 `provider` 可以点名另一家（清掉没在用的 key 走这里；它还有视频没取回时返回 409 `key_in_use`）；`/api/settings/venice-key` 三个旧地址保留，永远指 Venice 的那一个 |
 | `POST /api/auth/login`，`POST /api/auth/lock` | 口令 |
 | `POST /api/setup/request`，`POST /api/setup/status` | 首次设置的配对码（§14.4） |
 
@@ -356,6 +456,8 @@ scripts/uninstall.sh
 - 队列：文字先于排队的图片；出图前先卸载；取消；重启后恢复排队和进行中的云端任务。
 - mflux 进度解析：用第 1 节那几行真实输出做样本。
 - Venice 适配器对着假服务：提交、PROCESSING、两种完成形态、401 / 402 / 422（含退款）/ 429、超时后「再查一次」、远端删除。
+- OpenUncensored 适配器对着假服务（5.4）：目录筛选和查表报价；提交的字段、首帧只发内联 JPEG；查询、用 key 下载、签名链接从不使用；401 / 402、上游拒绝（只发一次）、429 / 503 按 `Retry-After` 退避、502、失败不收费并可重新提交、超时后「再查一次」、409、410 过期；404 保留 `id`、换回原来的 key 能接着取；可能已经被收下的提交（断开、504、500、没有 `id`）绝不自动重发；没有错误码的 422 不算内容被拒；哪些措辞算内容审核、哪些不算；下载到的不是视频就不存；重启后接着查；实际扣费写回花费。
+- 两家之间切换：未知的服务名拒绝启动；key 各存各的、互不外发，前缀不对的拒收；切过去再切回来，图库、花费、各自的 key 和默认值都在；切换时还在跑的任务回原来那一家取，那一家的 key 在取回之前清不掉；切换时还没提交的任务哪一家都不发；显示着另一家的页面提交不了；一家的 key 没了，绝不拿另一家的去试；改 key 的三套权限规则（本机、公网口令、Cloudflare Access）对新地址和点名另一家的请求同样生效；key 和签名链接不出现在响应、整个任务期间的事件、日志和数据目录的任何文件里（key 只在 `secrets.json`）。
 - guard：命中和不该命中的样本各一组。
 - 安全：错误的 `Host`、跨站 `Origin`、未登录的局域网请求、非本机改 key 都被拒；任何响应和日志里搜不到 key。
 
@@ -371,7 +473,7 @@ scripts/uninstall.sh
 
 ## 12. 这一版不做
 
-上传外部图片、图生图、LoRA、负面提示词、浅色主题、英文界面、多用户、HTTPS、第二家视频服务、导入 `~/Pictures/zimg/` 里的旧图、推送通知。
+上传外部图片、图生图、LoRA、负面提示词、浅色主题、英文界面、多用户、HTTPS、在页面上切换视频服务或两家同时可选（一次启用一家，由环境变量决定，见 5.4）、导入 `~/Pictures/zimg/` 里的旧图、推送通知。
 
 ## 13. 发布：帖子整理、排期与手动导出
 
@@ -442,7 +544,7 @@ post_assets(post_id, asset_id, position)
 flowchart LR
   B["浏览器"] -->|HTTPS| P["服务器 · 反向代理<br/>darkroom.example.com"]
   P -->|"127.0.0.1:4310<br/>X-Forwarded-For / -Proto"| D["服务器 · 暗房（公网模式）<br/>SQLite · 图库 · 队列"]
-  D -->|HTTPS| V["Venice（视频）"]
+  D -->|HTTPS| V["Venice 或 OpenUncensored（视频）"]
   D -->|"OpenAI 兼容网关 /v1<br/>Bearer token"| G["模型网关"]
   G --> W["模型机 · darkroom worker<br/>127.0.0.1:4311"]
   W -->|"文字：原样转发"| O["Ollama"]
@@ -464,7 +566,7 @@ flowchart LR
 | 3 | 公网口令至少 12 位 | 公网模式下设置或修改口令都要求 12–200 位。设口令时一并存 `password_remote_ok`（长度 ≥ 12）。远程登录先验证口令，再检查这个标记，不满足就 403 `password_too_short`；远程请求带着本机发的会话也一样进不来。 |
 | 4 | 失败要限速并锁定 | 按客户端地址：连续 5 次失败锁 1 分钟，之后每次锁定翻倍，最长 1 小时，成功一次清零。全站：10 分钟内远程失败 ≥ 20 次，冻结所有远程口令校验 15 分钟（本机不受影响）。被锁时直接 429 加 `Retry-After`，不跑 scrypt。登录、改口令和 key 时的当前口令、首次设置的请求和无效句柄都走这个计数（`server/limiter.mjs`）。 |
 | 5 | 会话 cookie | `__Host-darkroom_session`，属性 `Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800`。服务端同样检查签发时间不超过 7 天，并检查 `auth_epoch`。「闲置 30 分钟锁定」保留。 |
-| 6 | 改口令、填/换/删 key 要再输当前口令 | `PUT /api/settings/password` 带 `{current_password, password}`，`PUT`/`DELETE /api/settings/venice-key` 带 `{current_password, …}`。只要已设口令就必须带，本机也一样；这几个接口在公网模式下不再限本机，远程会话凭口令可以操作。会话被盗时，对方换不掉口令或 key。改口令后其他会话全部失效，当前会话换发新 cookie。 |
+| 6 | 改口令、填/换/删 key 要再输当前口令 | `PUT /api/settings/password` 带 `{current_password, password}`，`PUT`/`DELETE /api/settings/video-key`（和旧地址 `venice-key`）带 `{current_password, …}`。只要已设口令就必须带，本机也一样；这几个接口在公网模式下不再限本机，远程会话凭口令可以操作。会话被盗时，对方换不掉口令或 key。改口令后其他会话全部失效，当前会话换发新 cookie。 |
 | 7 | 所有页面、接口、媒体都要登录 | 没登录的远程请求只能拿到独立的登录页（`/` 和 `/login.html`、`/login.js`、`/styles.css`、`/favicon.svg`）、`POST /api/auth/login`，以及 §14.4 的两个接口：设口令之前一直可以访问；设了口令之后，只在有「已确认、未领取、确认不到 30 分钟」的请求时可以访问。其他路径，包括应用的 JS、`/api/*`、`/api/events`、`/media/*` 和不存在的路径，统一返回 401 和同一个正文 `{"error":"login_required"}`，不暴露路径是否存在。 |
 | 8 | 不被收录，不暴露细节 | 每个响应都带 `X-Robots-Tag: noindex, nofollow, noarchive` 和 `Cache-Control: private, no-store`（防止前置缓存存下 `.js`/`.css`），覆盖处理函数写的值。没有 `Server`、`X-Powered-By` 或版本号；500 只返回 `{"error":"internal"}`；静态文件来自启动时的固定清单，没有目录列表。 |
 | 9 | 内容红线照旧 | §6 不动；worker 再执行一遍（§14.5）。 |
@@ -601,7 +703,7 @@ flowchart LR
 
 **停用的口令体系**：口令登录、`POST /api/auth/login`、首次设置配对（`/api/setup/*` 和 `scripts/setup.mjs`）、`PUT /api/settings/password`、`POST /api/auth/lock` 和闲置锁定。token 通过之后，这些接口返回 404，`/login.html`、`/login.js` 也是 404；没有 token 仍是 403。数据库里以前的口令和会话 cookie 一律不算数。服务端启动时把模式记进数据库（`auth_mode`），`scripts/setup.mjs` 看到环境变量或这条记录就拒绝运行，不依赖运行脚本时有没有带上 env 文件。界面上隐藏口令、闲置锁定和首次设置，「锁定」换成「退出」，指向 `/cdn-cgi/access/logout`。
 
-**改 Venice key 要重新验证**：`PUT` 和 `DELETE /api/settings/venice-key` 要求 token 的 `iat` 在 10 分钟以内，否则返回 403 `reauth_required`；service token 永远返回 403 `owner_only`。不再要当前口令。设置页说明原因，并给一个「重新用 Google 验证」按钮：先走 `/cdn-cgi/access/logout`，再重新打开站点登录，回到设置里改。这样只偷到 Access cookie 的人，过了 10 分钟就换不掉 key。测试 key（`POST /api/settings/venice-key/test`）不受这条限制。
+**改视频服务的 key 要重新验证**：`PUT` 和 `DELETE /api/settings/video-key`（和旧地址 `venice-key`）要求 token 的 `iat` 在 10 分钟以内，否则返回 403 `reauth_required`；service token 永远返回 403 `owner_only`。不再要当前口令。设置页说明原因，并给一个「重新用 Google 验证」按钮：先走 `/cdn-cgi/access/logout`，再重新打开站点登录，回到设置里改。这样只偷到 Access cookie 的人，过了 10 分钟就换不掉 key。测试 key（`POST /api/settings/video-key/test`）不受这条限制。
 
 其他：
 

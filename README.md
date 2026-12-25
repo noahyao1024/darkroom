@@ -1,6 +1,6 @@
 # Darkroom (暗房)
 
-Local-first creative studio for Apple Silicon Macs: write with a local or OpenAI-compatible LLM, generate images locally via `mflux` (MLX), turn frames into video with the Venice API, and organize scheduled posts for manual publishing.
+Local-first creative studio for Apple Silicon Macs: write with a local or OpenAI-compatible LLM, generate images locally via `mflux` (MLX), turn frames into video through a cloud video API (Venice or OpenUncensored), and organize scheduled posts for manual publishing.
 
 **Zero npm dependencies.** Built entirely on Node.js 24 built-ins (`node:http`, `node:sqlite`, `node:child_process`, `fetch`, `node:test`) and buildless browser ES modules.
 
@@ -10,7 +10,7 @@ Local-first creative studio for Apple Silicon Macs: write with a local or OpenAI
 
 ## Highlights
 
-- **Clear execution boundary by color** — green dot means local (offline, free, never leaves your machine); amber dot means cloud (sent to Venice, pay-per-run with live quote before submission).
+- **Clear execution boundary by color** — green dot means local (offline, free, never leaves your machine); amber dot means cloud (sent to the video provider you chose, pay-per-run with the price shown before submission).
 - **16 GB Apple Silicon memory-aware queue** — a single local queue (`concurrency: 1`) prioritizes interactive text jobs ahead of queued image jobs and automatically unloads Ollama models from unified memory before spawning `mflux`.
 - **Full provenance chain** — Chat message → *"Draw"* → Image → *"Animate"* → Video → *"Publish"*. Every asset remembers where it came from, and everything runs as a resumable SQLite-backed background job.
 - **Platform-neutral publishing desk** — group 1–20 library assets into posts, draft captions in your configured voice, schedule dates on a weekly strip, and export numbered files + `#ai`-tagged captions in four steps without handing credentials to any third-party platform.
@@ -23,7 +23,7 @@ Local-first creative studio for Apple Silicon Macs: write with a local or OpenAI
 - **Node.js 24+** (`node -v`, no `npm install` needed).
 - **Text backend**: [Ollama](https://ollama.com/) running locally, or any OpenAI-compatible `/v1` endpoint.
 - **Image backend**: [`mflux`](https://github.com/filipstrand/mflux) (`mflux-generate-z-image-turbo`).
-- **Video backend** *(optional)*: a [Venice](https://venice.ai/) API key (writing, image generation, library, and post scheduling work without it).
+- **Video backend** *(optional)*: a [Venice](https://venice.ai/) API key, or prepaid [OpenUncensored](https://openuncensored.com/) credit (see [Video Providers](#video-providers); writing, image generation, library, and post scheduling work without either).
 
 ## Quick Start
 
@@ -62,7 +62,9 @@ All paths, endpoints, and models can be configured with environment variables:
 | `MFLUX_BIN` | `~/.local/share/imagegen/.venv/bin/mflux-generate-z-image-turbo` | Path to `mflux-generate-z-image-turbo` |
 | `MFLUX_MODEL` | `avlp12/CyberRealistic-Z-Image-Turbo-v4-mflux-4bit` | `mflux` `--model` value |
 | `MFLUX_BASE_MODEL` | `z-image-turbo` | `mflux` `--base-model` value |
+| `DARKROOM_VIDEO_PROVIDER` | `venice` | Which cloud video service new videos go to: `venice` or `openuncensored` (see [Video Providers](#video-providers)) |
 | `VENICE_URL` | `https://api.venice.ai/api/v1` | Venice API base URL |
+| `OPENUNCENSORED_URL` | `https://api.openuncensored.com/v1` | OpenUncensored API base URL (`https`, or `http` on loopback) |
 | `DARKROOM_ALLOWED_HOSTS` | *(unset)* | Comma-separated domain names allowed through a local reverse proxy |
 | `DARKROOM_TRUST_PROXY` | `0` | Set `1` behind a local TLS reverse proxy (enables `https://` Origin check & `Secure` cookie) |
 | `DARKROOM_PUBLIC_URL` | *(unset)* | `https://<host>`: **public mode** behind a reverse proxy on the same machine (see below) |
@@ -76,7 +78,32 @@ All paths, endpoints, and models can be configured with environment variables:
 | `DARKROOM_OWNER_EMAILS` | *(required with it)* | Comma-separated addresses allowed in (case-insensitive) |
 | `DARKROOM_CF_ACCESS_SERVICE_TOKEN_IDS` | *(empty)* | Comma-separated service-token client IDs (`common_name`) allowed in, for automated checks |
 
-> **Security note on reverse proxies:** Even when `DARKROOM_ALLOWED_HOSTS` and `DARKROOM_TRUST_PROXY=1` are enabled, forwarded requests are never treated as local loopback — password changes, Venice API key changes, and LAN binding toggles remain restricted to direct localhost access on the host machine.
+> **Security note on reverse proxies:** Even when `DARKROOM_ALLOWED_HOSTS` and `DARKROOM_TRUST_PROXY=1` are enabled, forwarded requests are never treated as local loopback — password changes, video API key changes, and LAN binding toggles remain restricted to direct localhost access on the host machine.
+
+## Video Providers
+
+Video is the one step that leaves the machine. Exactly one cloud service is active at a time, chosen by `DARKROOM_VIDEO_PROVIDER`: unset means Venice, and an unknown value stops the server from starting. Full specification: [design §5.3–5.4](docs/design.md#54-视频openuncensored).
+
+| | Venice (default) | OpenUncensored (`DARKROOM_VIDEO_PROVIDER=openuncensored`) |
+|---|---|---|
+| What it makes | image-to-video and text-to-video | image-to-video only: a first frame from the library is required |
+| Models | the catalog entries Venice marks `uncensored` | the three in its catalog, all relayed to an upstream (Venice today) |
+| Who sees the frame and the prompt | Venice, plus the model vendor for `anonymized` models | OpenUncensored and its upstream |
+| Their copy of the clip | deleted as soon as Darkroom has saved it | **cannot be deleted**: kept 7 days, then removed by them |
+| Price | quote endpoint | the price table in the catalog; the charge reported on completion replaces the estimate |
+| Charged | at submit, refunded on rejection | on completion; a failed clip is free |
+| Key | created in the Venice account | `ou-…`, shown once when buying prepaid credit (no account); its balance can be read |
+| A clip belongs to | the account | **the key that created it**: no other key can fetch it |
+
+Topping up OpenUncensored issues a *new* key unless you tick "Add to a key I already have" on its credits page. Add credit to the key Darkroom already has, or let running clips finish before you replace the key: a clip sent with the old key cannot be collected with the new one (put the old key back and press 「再查一次」 if that happens).
+
+The page says this where it matters: the model tag reads 「成片留存 7 天」, the notice above the button names both parties, and a clip's details show until when the remote copy exists.
+
+**Switching** is the environment variable plus a restart, and touches no data. Chats, pictures, the library, posts and sign-in have nothing to do with it. Each provider keeps its own key (in `secrets.json`) and its own default model, duration and resolution. Every video job remembers the provider it was sent to, so a clip still in progress when you switch is collected from the service that is making it, with that service's key. A job that had not been sent yet is sent to neither service: it ends as "the provider changed" with nothing charged, and you generate it again. A page left open across the switch picks up the new provider's models, prices and notice by itself, and the server refuses a submission from a page that still shows the other one. A key left over for the provider not in use is listed in Settings so it can be cleared, once nothing is waiting to be collected with it. An `ou-` key is only ever saved for, and sent to, OpenUncensored.
+
+**Rolling back** to Venice: remove `DARKROOM_VIDEO_PROVIDER` (or set it to `venice`) and restart. If you also go back to a version of the code from before OpenUncensored support, let its running videos finish first: the older code would ask Venice about them and lose them.
+
+How far the OpenUncensored adapter has been checked: the catalog and the error format against the real service; create, status and download only against the fake in `test/fakes/` (they need paid credit).
 
 ## Public Deployment (public mode, remote models, worker)
 
@@ -86,7 +113,7 @@ Darkroom can run on an always-on machine, reachable over HTTPS, while text and p
 browser ─HTTPS─▶ reverse proxy ─▶ Darkroom (public mode, 127.0.0.1:4310) ─▶ OpenAI-compatible gateway ─▶ worker on the model machine (127.0.0.1:4311) ─▶ Ollama / mflux
 ```
 
-**Public mode** (`DARKROOM_PUBLIC_URL=https://darkroom.example.com`) has no switches: it listens on `127.0.0.1` only and trusts forwarding headers only from the proxy on the same machine (anything else is `421`); remote requests are `403` until a password exists; passwords are at least 12 characters; failed attempts lock the address (5 → 1 min, doubling to 1 h) and 20 failures site-wide freeze remote password checks for 15 min, without running scrypt; the session cookie is `__Host-darkroom_session` (`Secure; HttpOnly; SameSite=Strict`, 7 days); changing the password or the Venice key needs the current password; signed-out visitors get only the login page and one identical `401` for every other path; every response carries `X-Robots-Tag: noindex` and `Cache-Control: private, no-store`.
+**Public mode** (`DARKROOM_PUBLIC_URL=https://darkroom.example.com`) has no switches: it listens on `127.0.0.1` only and trusts forwarding headers only from the proxy on the same machine (anything else is `421`); remote requests are `403` until a password exists; passwords are at least 12 characters; failed attempts lock the address (5 → 1 min, doubling to 1 h) and 20 failures site-wide freeze remote password checks for 15 min, without running scrypt; the session cookie is `__Host-darkroom_session` (`Secure; HttpOnly; SameSite=Strict`, 7 days); changing the password or the video API key needs the current password; signed-out visitors get only the login page and one identical `401` for every other path; every response carries `X-Robots-Tag: noindex` and `Cache-Control: private, no-store`.
 
 **Remote model mode** (`DARKROOM_IMAGE_API_URL`, with text on `OPENAI_BASE_URL`): pictures are requested from the gateway with `stream: true`; progress, cancellation and errors (model machine offline, busy, gateway down) show up as they do locally. The status pill shows 「模型机 在线/离线」.
 
@@ -132,7 +159,7 @@ With `DARKROOM_AUTH=cloudflare-access`, Cloudflare Access signs people in (for e
 
 - **Every request** needs a valid `Cf-Access-Jwt-Assertion` header, requests from the server itself included; the `CF_Authorization` cookie is not accepted. Only `RS256`; the key is looked up by `kid` in the team's JWKS (cached; an unknown `kid` refetches it at most once a minute, 5 s timeout; unreachable with nothing cached → `503`). `iss` must be the team domain, `aud` must contain the AUD, `exp`/`nbf`/`iat` allow 60 s of clock skew, `type` must be `app`, and the `email` must be on `DARKROOM_OWNER_EMAILS` (or a service token's `common_name` on the allow list). Anything else is one identical `403`; the log records a reason code, never the token.
 - **Gone:** password login, `/api/auth/login`, first-run pairing (the endpoints and `scripts/setup.mjs`), `PUT /api/settings/password` and the idle lock all answer `404` and are hidden in the UI. 「锁定」 becomes 「退出」, which goes to `/cdn-cgi/access/logout`.
-- **Changing the Venice key** needs a token issued in the last 10 minutes (`403 reauth_required` otherwise; the settings page explains and offers 「重新用 Google 验证」), and a service token can never change it. Someone holding only a stolen Access cookie cannot swap the key.
+- **Changing the video API key** needs a token issued in the last 10 minutes (`403 reauth_required` otherwise; the settings page explains and offers 「重新用 Google 验证」), and a service token can never change it. Someone holding only a stolen Access cookie cannot swap the key.
 - Everything else in public mode stays as it is.
 
 In Cloudflare Zero Trust, add a self-hosted application for `darkroom.example.com` with Google as the only login method and an Allow policy for the owner's address (plus a Service Auth policy and a service token if you want automated checks). Then add to the settings file and restart:
@@ -150,7 +177,7 @@ To roll back to a single Mac: `scripts/uninstall.sh` on the server, `scripts/uni
 
 ## Testing & Local Fakes
 
-The test suite runs offline against in-process fake Ollama, `mflux`, OpenAI `/v1` (including a gateway that streams pictures), and Venice servers without touching real user data. Public-mode tests send real HTTP requests shaped like a reverse proxy's; Cloudflare Access tests sign tokens with RSA keys made on the spot and serve them from a fake JWKS endpoint:
+The test suite runs offline against in-process fake Ollama, `mflux`, OpenAI `/v1` (including a gateway that streams pictures), Venice and OpenUncensored servers without touching real user data. Public-mode tests send real HTTP requests shaped like a reverse proxy's; Cloudflare Access tests sign tokens with RSA keys made on the spot and serve them from a fake JWKS endpoint:
 
 ```sh
 node --test
@@ -161,6 +188,13 @@ You can also run the standalone fake Venice server for UI development without an
 ```sh
 node test/fakes/venice.mjs --serve 4399
 DARKROOM_PORT=4377 DARKROOM_HOME=/tmp/dr DARKROOM_MEDIA=/tmp/dr/media VENICE_URL=http://127.0.0.1:4399 node server/server.mjs
+```
+
+The same for OpenUncensored (`ou-test-GOOD-key-7xQz` is accepted; tags like `[rejected]`, `[402]`, `[fail]`, `[slow]`):
+
+```sh
+node test/fakes/openuncensored.mjs --serve 4398
+DARKROOM_PORT=4377 DARKROOM_HOME=/tmp/dr DARKROOM_MEDIA=/tmp/dr/media DARKROOM_VIDEO_PROVIDER=openuncensored OPENUNCENSORED_URL=http://127.0.0.1:4398 node server/server.mjs
 ```
 
 ## Project Layout
@@ -180,7 +214,7 @@ server/queue.mjs       Local (concurrency 1, text-first) & cloud (concurrency 2)
 server/text.mjs        Ollama & OpenAI /v1 streaming client, chat & draft writers
 server/image.mjs       mflux subprocess runner, tqdm progress parser, time estimator
 server/posts.mjs       Post scheduling, tag normalization, #ai export formatter
-server/video/          Video provider interface, Venice adapter, resumable cloud job
+server/video/          Video provider interface, Venice and OpenUncensored adapters, resumable cloud job
 server/guard.mjs       Hardcoded content red-line checks
 server/media.mjs       Thumbnails, first-frame JPEG encoding, Range media streaming
 server/secrets.mjs     0600 secrets.json store
