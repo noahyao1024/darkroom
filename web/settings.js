@@ -2,6 +2,7 @@
 import { $, h, api, money, secs, ACCESS_LOGOUT } from './util.js';
 import { S, on } from './store.js';
 import { openDialog, promptBox, confirmBox, toast } from './ui.js';
+import { keyWhere, keyTestText, keyNote } from './provider.js';
 
 let root;
 let data = null; // GET /api/settings
@@ -12,7 +13,7 @@ export function init(section) {
   root = section;
   root.innerHTML = String(h`<div class="page"><div class="head"><h1>设置</h1><span class="sp"></span><button class="status" data-status data-sheet></button></div><div class="body"><div class="set" data-set></div></div></div>`);
   root.addEventListener('click', onClick);
-  on('state', () => { if (root.offsetParent && data) { data.venice_key.set = S.state.cloud.configured; } });
+  on('state', () => { if (root.offsetParent && data) { data.video_key.set = S.state.cloud.configured; } });
 }
 
 export async function show() {
@@ -41,7 +42,8 @@ function renderAll() {
   // Public mode: password and key change from anywhere signed in, with the current password (design §14.2).
   // Cloudflare Access mode: the key changes for an owner signed in with Google, never a service token (§14.8).
   const canEdit = acc ? !data.access.service : L || pub;
-  const k = data.venice_key;
+  const k = data.video_key;
+  const pv = data.video_provider;
   const localNote = canEdit || acc ? '' : '（只能在这台 Mac 上改）';
   $('[data-set]', root).innerHTML = String(h`
     <div class="label">访问</div>
@@ -52,7 +54,8 @@ function renderAll() {
     <div class="line"><div>闲置 30 分钟后锁定<small>锁定后所有设备都要重新输入口令。</small></div><span class="sp"></span>${sw(s.idle_lock, 'idle')}</div>`}
 
     <div class="label">视频（云端）</div>
-    <button class="line${canEdit ? '' : ' off'}" data-act="key"><div>Venice API key<small>只保存在${pub ? '服务器' : '这台 Mac '}上，页面读不回来${acc ? '。改 key 前要在 10 分钟内用 Google 验证过' : ''}${localNote}</small></div><span class="sp"></span><span class="v">${k.set ? `已设置 ····${k.tail} ›` : '未设置 ›'}</span></button>
+    <button class="line${canEdit ? '' : ' off'}" data-act="key"><div>${pv.name} API key<small>只保存在${pub ? '服务器' : '这台 Mac '}上，页面读不回来${acc ? '。改 key 前要在 10 分钟内用 Google 验证过' : ''}${localNote}</small></div><span class="sp"></span><span class="v">${k.set ? `已设置 ····${k.tail} ›` : '未设置 ›'}</span></button>
+    ${data.other_video_keys.map((o) => h`<button class="line${canEdit ? '' : ' off'}" data-act="other-key" data-provider="${o.id}"><div>${o.name} API key（没在用）<small>新视频由 ${pv.name} 做。这个 key 只用来取回以前交给 ${o.name} 的视频，或者换回 ${o.name} 时用；都用不上了再清除。</small></div><span class="sp"></span><span class="v">已设置 ····${o.tail} ›</span></button>`)}
     <button class="line" data-act="budget"><div>每月预算<small>超过后每次生成都要再确认一次。「本月已用」是按报价估算的，不是余额。</small></div><span class="sp"></span><span class="v">${money(s.budget_usd)} ›</span></button>
     <button class="line" data-act="video-defaults"><div>默认模型</div><span class="sp"></span><span class="v">${modelName(s.video_model)} · ${secs(s.video_duration)} 秒 · ${s.video_resolution} ›</span></button>
 
@@ -102,6 +105,7 @@ async function onClick(e) {
   if (act === 'blur') await put({ blur: !s.blur });
   if (act === 'password') passwordDialog();
   if (act === 'key') keyDialog();
+  if (act === 'other-key') otherKeyDialog(e.target.closest('[data-provider]').dataset.provider);
   if (act === 'budget') {
     const v = await promptBox({ title: '每月预算（美元）', value: String(s.budget_usd), type: 'number', okLabel: '保存', validate: (x) => (Number(x) >= 0 && Number(x) <= 10000 ? null : '要是 0 到 10000 之间的数字。') });
     if (v !== null) await put({ budget_usd: Number(v) });
@@ -201,18 +205,19 @@ function passwordDialog() {
 }
 
 function keyDialog() {
-  const k = data.venice_key;
+  const k = data.video_key;
   const L = accessMode() ? !data.access.service : data.local || data.public_mode;
   const where = data.public_mode ? '服务器' : '这台 Mac ';
   openDialog({
-    title: 'Venice API key',
-    body: h`<p>${k.set ? `已设置 ····${k.tail}。key 只保存在${where}上，页面读不回来。` : '在 venice.ai 的 Settings → API 新建一个 key，粘贴到这里。'}</p>
+    title: `${data.video_provider.name} API key`,
+    body: h`<p>${k.set ? `已设置 ····${k.tail}。key 只保存在${where}上，页面读不回来。` : keyWhere()}</p>
+      ${k.set && keyNote() ? h`<p class="note">${keyNote()}</p>` : ''}
       ${L ? h`${reauthNote(accessMode() && !data.access.fresh)}${currentField()}<input class="field small" type="password" data-key placeholder="${k.set ? '粘贴新的 key 替换' : '粘贴 API key'}" autocomplete="off">` : h`<p class="note">${accessMode() ? '只有用 Google 登录的主人才能保存或清除 key。' : '保存或清除 key 只能在这台 Mac 上操作。'}</p>`}
       <p class="err" hidden></p><p class="note" data-test-result></p>`,
     actions: [
       ...(k.set ? [{ label: '测试', onClick: async ({ el }) => {
-        const r = await api('POST', '/api/settings/venice-key/test', {}).catch((er) => ({ ok: false, code: er.code }));
-        $('[data-test-result]', el).textContent = r.ok ? '测试通过，Venice 接受这个 key。' : r.code === 'key_invalid' ? 'Venice 不接受这个 key。' : '现在连不上 Venice。';
+        const r = await api('POST', '/api/settings/video-key/test', {}).catch((er) => ({ ok: false, code: er.code }));
+        $('[data-test-result]', el).textContent = keyTestText(r);
         return false;
       } }] : []),
       ...(k.set && L ? [{ label: '清除', kind: 'danger', onClick: async ({ el }) => {
@@ -221,8 +226,8 @@ function keyDialog() {
         const cur = currentValue(el);
         if (!await confirmBox('清除 key？', '清除后视频区不可用，写作和图片照常。', '清除', true)) return false;
         try {
-          const r = await api('DELETE', '/api/settings/venice-key', cur);
-          data.venice_key = r.venice_key; renderAll(); toast('key 已清除'); return true;
+          const r = await api('DELETE', '/api/settings/video-key', cur);
+          data.video_key = r.video_key; renderAll(); toast('key 已清除'); return true;
         } catch (er) { keyError(el, er); return false; }
       } }] : []),
       { label: '关闭' },
@@ -231,11 +236,11 @@ function keyDialog() {
         const err = $('.err', el);
         if (!key) { err.textContent = '先粘贴 key。'; err.hidden = false; return false; }
         try {
-          const r = await api('PUT', '/api/settings/venice-key', { ...currentValue(el), key });
-          data.venice_key = r.venice_key;
+          const r = await api('PUT', '/api/settings/video-key', { ...currentValue(el), key });
+          data.video_key = r.video_key;
           renderAll();
-          const t = await api('POST', '/api/settings/venice-key/test', {});
-          toast(t.ok ? 'key 已保存，测试通过。' : t.code === 'key_invalid' ? 'key 已保存，但 Venice 不接受它。' : 'key 已保存，但现在连不上 Venice。', !t.ok, 5000);
+          const t = await api('POST', '/api/settings/video-key/test', {});
+          toast(keyTestText(t, { saved: true }), !t.ok, 5000);
           return true;
         } catch (er) { keyError(el, er); return false; }
       } }] : []),
@@ -243,21 +248,54 @@ function keyDialog() {
   });
 }
 
+/** A key kept for a provider that is not the active one (design §5.4): all there is to do with it is clear it. */
+function otherKeyDialog(id) {
+  const o = data.other_video_keys.find((x) => x.id === id);
+  if (!o) return;
+  const L = accessMode() ? !data.access.service : data.local || data.public_mode;
+  const where = data.public_mode ? '服务器' : '这台 Mac ';
+  openDialog({
+    title: `${o.name} API key（没在用）`,
+    body: h`<p>已设置 ····${o.tail}，保存在${where}上。新视频由 ${data.video_provider.name} 做，这个 key 不会发给它。它还有两个用处：取回以前交给 ${o.name}、还没取回的视频；服务器换回 ${o.name} 时接着用。</p>
+      ${L ? h`${reauthNote(accessMode() && !data.access.fresh)}${currentField()}` : h`<p class="note">${accessMode() ? '只有用 Google 登录的主人才能清除 key。' : '清除 key 只能在这台 Mac 上操作。'}</p>`}
+      <p class="err" hidden></p>`,
+    actions: [
+      { label: '关闭' },
+      ...(L ? [{ label: '清除', kind: 'danger', onClick: async ({ el }) => {
+        const err = $('.err', el);
+        if (needCurrent() && !$('[data-cur]', el).value) { err.textContent = '先输入当前口令。'; err.hidden = false; return false; }
+        const cur = currentValue(el);
+        if (!await confirmBox('清除 key？', `清除后，以前交给 ${o.name}、还没取回的视频就取不回来了（这里没有地方把它填回去），换回 ${o.name} 时也要重新填。交给 ${data.video_provider.name} 的视频不受影响。`, '清除', true)) return false;
+        try {
+          await api('DELETE', '/api/settings/video-key', { ...cur, provider: o.id });
+          data.other_video_keys = data.other_video_keys.filter((x) => x.id !== o.id); renderAll(); toast('key 已清除'); return true;
+        } catch (er) { keyError(el, er); return false; }
+      } }] : []),
+    ],
+  });
+}
+
+const PRIVACY_NOTE = { private: ' · 不留存', anonymized: ' · 匿名转发' };
+
 function videoDefaults() {
   const s = data.settings;
   const models = catalog?.models || [];
   const i2v = models.filter((m) => m.model_type === 'image-to-video');
   const t2v = models.filter((m) => m.model_type === 'text-to-video');
-  const opt = (list, sel) => list.map((m) => h`<option value="${m.id}" ${m.id === sel ? 'selected' : ''}>${m.name}${m.privacy === 'private' ? ' · 不留存' : ' · 匿名转发'}${m.quote5 !== null ? ` · ${money(m.quote5)}` : ''}</option>`);
-  const durs = ['5s', '6s', '8s', '10s', '15s'];
+  const opt = (list, sel) => list.map((m) => h`<option value="${m.id}" ${m.id === sel ? 'selected' : ''}>${m.name}${PRIVACY_NOTE[m.privacy] || ''}${m.quote5 !== null ? ` · ${money(m.quote5)}` : ''}</option>`);
+  // Venice has dozens of models: a short fixed list. Elsewhere, what the catalog's models actually take.
+  const venice = data.video_provider.id === 'venice';
+  const all = (key) => [...new Set(models.flatMap((m) => m[key]))].sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
+  const durs = venice ? ['5s', '6s', '8s', '10s', '15s'] : all('durations');
+  const ress = venice ? ['480P', '720p', '768P', '1080P'] : all('resolutions');
   openDialog({
     title: '视频默认值',
     body: catalog ? h`<div class="grid2">
       <span>图生视频</span><select data-i2v>${opt(i2v, s.video_model)}</select>
-      <span>文生视频</span><select data-t2v>${opt(t2v, s.video_model_t2v)}</select>
+      ${t2v.length ? h`<span>文生视频</span><select data-t2v>${opt(t2v, s.video_model_t2v)}</select>` : ''}
       <span>时长</span><select data-dur>${durs.map((d) => h`<option value="${d}" ${d === s.video_duration ? 'selected' : ''}>${secs(d)} 秒</option>`)}</select>
-      <span>清晰度</span><select data-res>${['480P', '720p', '768P', '1080P'].map((r) => h`<option value="${r}" ${r === s.video_resolution ? 'selected' : ''}>${r}</option>`)}</select>
-      </div><p class="note" style="margin-top:10px">所选模型不支持的时长或清晰度，会自动换成它支持的最接近的一项。</p>` : h`<p>暂时拿不到 Venice 的模型目录。</p>`,
-    actions: catalog ? [{ label: '取消' }, { label: '保存', kind: 'primary', onClick: ({ el }) => put({ video_model: $('[data-i2v]', el).value, video_model_t2v: $('[data-t2v]', el).value, video_duration: $('[data-dur]', el).value, video_resolution: $('[data-res]', el).value }) }] : [{ label: '关闭' }],
+      ${ress.length ? h`<span>清晰度</span><select data-res>${ress.map((r) => h`<option value="${r}" ${r === s.video_resolution ? 'selected' : ''}>${r}</option>`)}</select>` : ''}
+      </div><p class="note" style="margin-top:10px">所选模型不支持的时长或清晰度，会自动换成它支持的最接近的一项。</p>` : h`<p>暂时拿不到 ${data.video_provider.name} 的模型目录。</p>`,
+    actions: catalog ? [{ label: '取消' }, { label: '保存', kind: 'primary', onClick: ({ el }) => put({ video_model: $('[data-i2v]', el).value, video_model_t2v: $('[data-t2v]', el)?.value, video_duration: $('[data-dur]', el).value, video_resolution: $('[data-res]', el)?.value }) }] : [{ label: '关闭' }],
   });
 }

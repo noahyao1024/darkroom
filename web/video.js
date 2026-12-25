@@ -1,6 +1,7 @@
-// 视频 (design §3.4): first frame from the library only, motion prompt, Venice model, live quote.
+// 视频 (design §3.4, §5.4): first frame from the library only, motion prompt, the provider's model, live quote.
 import { $, h, raw, put, api, ICON, ring, clock, spoken, money, secs, jobError, autoGrow, download } from './util.js';
 import { S, on, active, recent, videoElapsed, keySet, spend, accessMode } from './store.js';
+import { provider, providerName, keySteps, keyTestText, topupUrl, topupNote } from './provider.js';
 import { toast, openMenu, confirmBox } from './ui.js';
 import { go } from './nav.js';
 import { createFeed } from './feed.js';
@@ -26,7 +27,7 @@ export function init(section) {
   root = section;
   root.innerHTML = String(h`
     <div class="page">
-      <div class="head"><h1>视频</h1><span class="sub">Venice API</span><span class="sp"></span><button class="status" data-status data-sheet></button></div>
+      <div class="head"><h1>视频</h1><span class="sub" data-provider-sub></span><span class="sp"></span><button class="status" data-status data-sheet></button></div>
       <div class="body"><div class="maker">
         <div class="form">
           <div class="label">首帧（来自图库）</div>
@@ -54,9 +55,17 @@ export function init(section) {
     autoGrow(prompt, 240);
   });
   on('tick', () => { if (root.offsetParent) renderLive(); });
-  on('state', () => { if (root.offsetParent) { renderEnd(); } });
-  on('snapshot', () => { if (root.offsetParent) renderAll(); });
-  on('asset', (d) => { if (d.asset?.kind === 'image' && !d.updated) { frames.unshift(d.asset); renderFrames(); } });
+  on('state', () => { syncProvider(); if (root.offsetParent) { renderSub(); renderEnd(); } });
+  on('snapshot', () => { syncProvider(); if (root.offsetParent) renderAll(); });
+  on('asset', (d) => {
+    if (d.asset?.kind !== 'image' || d.updated) return;
+    frames.unshift(d.asset);
+    // Where a first frame is required, the first picture to arrive becomes it.
+    const before = selected;
+    settleFrame();
+    renderFrames();
+    if (selected !== before) { renderModelPart(); renderEnd(); requote(); }
+  });
 }
 
 export async function show(param) {
@@ -78,6 +87,13 @@ async function loadFrames(param) {
     selected = frames.some((f) => f.id === param) ? param : selected;
   }
   if (!selected || (selected !== 'none' && !frames.some((f) => f.id === selected))) selected = frames[0]?.id || 'none';
+  settleFrame();
+}
+
+/** Text to video is the provider's to offer. Without it "no first frame" is not a choice. */
+const t2v = () => provider().text_to_video !== false;
+function settleFrame() {
+  if (!t2v() && selected === 'none' && frames.length) selected = frames[0].id;
 }
 
 async function loadCatalog() {
@@ -92,7 +108,28 @@ async function loadCatalog() {
   }
 }
 
-const mode = () => (selected === 'none' ? 't2v' : 'i2v');
+/**
+ * The models, their prices and what the notice says belong to one provider. A page left open while the
+ * server was restarted with the other one drops all of it and reads the new provider's (design §5.4).
+ */
+let syncing = false;
+async function syncProvider() {
+  if (syncing || !catalog?.provider || !S.state || catalog.provider === provider().id) return;
+  syncing = true;
+  catalog = null;
+  choice.i2v = null;
+  choice.t2v = null;
+  quote = { value: null, loading: false, seq: quote.seq + 1, error: null };
+  renderAll();
+  await loadCatalog();
+  syncing = false;
+  renderAll();
+  requote();
+}
+
+const mode = () => (selected === 'none' && t2v() ? 't2v' : 'i2v');
+/** The first frame an image-to-video model would get, if one is chosen. */
+const frameId = () => (selected && selected !== 'none' ? selected : null);
 const models = () => (catalog?.models || []).filter((m) => m.model_type === (mode() === 'i2v' ? 'image-to-video' : 'text-to-video'));
 function model() {
   const list = models();
@@ -116,19 +153,30 @@ function shownDurations(m) {
   return keep.length <= 5 ? keep : m.durations.slice(0, 5);
 }
 
-const privacyTag = (m) => (m.privacy === 'private' ? h`<span class="tag">不留存</span>` : h`<span class="tag warn">匿名转发</span>`);
+/** `relayed` (design §5.4): through the provider to its upstream, and the clip stays with the provider for a while. */
+function privacyTag(m) {
+  if (m.privacy === 'private') return h`<span class="tag">不留存</span>`;
+  if (m.privacy !== 'relayed') return h`<span class="tag warn">匿名转发</span>`;
+  const days = provider().retention_days;
+  return h`<span class="tag warn">${days ? `成片留存 ${days} 天` : '经上游转发'}</span>`;
+}
 
-function renderAll() { renderFrames(); renderModelPart(); renderEnd(); renderGrid(); }
+function renderAll() { settleFrame(); renderSub(); renderFrames(); renderModelPart(); renderEnd(); renderGrid(); }
+
+function renderSub() {
+  $('[data-provider-sub]', root).textContent = S.state ? `${provider().name} API` : '';
+}
 
 function renderFrames() {
   put($('[data-frames]', root), h`${frames.map((f) => h`<button class="tile ph media${selected === f.id ? ' sel' : ''}" data-frame="${f.id}" style="aspect-ratio:${f.width}/${f.height}" title="${f.width}×${f.height}"><img src="${f.thumb}" alt="" loading="lazy"></button>`)}
-    <button class="none${selected === 'none' ? ' sel' : ''}" data-frame="none">不用<br>首帧</button>`);
+    ${t2v() ? h`<button class="none${selected === 'none' ? ' sel' : ''}" data-frame="none">不用<br>首帧</button>`
+      : frames.length ? '' : h`<p class="note">图库里还没有图片。${provider().name} 只做图生视频：先去<a href="#image">图片</a>做一张，再回来选它做首帧。</p>`}`);
 }
 
 function renderModelPart() {
   const el = $('[data-model-part]', root);
   if (catalogError) { el.innerHTML = String(h`<div class="label">模型</div><p class="err">${catalogError}</p><button class="btn" data-act="reload-catalog" style="margin-top:8px">再试一次</button>`); return; }
-  if (!catalog) { el.innerHTML = String(h`<div class="label">模型</div><p class="note">正在读取 Venice 的模型目录…</p>`); return; }
+  if (!catalog) { el.innerHTML = String(h`<div class="label">模型</div><p class="note">正在读取 ${provider().name} 的模型目录…</p>`); return; }
   settle();
   const m = model();
   if (!m) { el.innerHTML = String(h`<div class="label">模型</div><p class="note">目录里没有可用的${mode() === 'i2v' ? '图生视频' : '文生视频'}模型。</p>`); return; }
@@ -143,6 +191,12 @@ function renderModelPart() {
 
 function outText(m) {
   const what = mode() === 'i2v' ? '首帧图片和动作描述' : '动作描述';
+  if (m.privacy === 'relayed') {
+    const p = provider();
+    const up = m.upstream?.length ? `（现在是 ${m.upstream.map(providerName).join('、')}）` : '';
+    const kept = p.retention_days ? `成片会在 ${p.name} 上保留 ${p.retention_days} 天才删除，暗房下载之后也没法提前删。` : '';
+    return `这一步会离开本机：${what}会发给 ${p.name}，再由它转给上游的模型服务${up}，两边都看得到内容。${kept}文字和图片始终在本机生成。`;
+  }
   const keep = m.privacy === 'private' ? '所选模型不留存内容。' : 'Venice 会匿名转发给模型厂商，厂商看得到内容，并可能留存。';
   return `这一步会离开本机：${what}会发给 Venice，${keep}文字和图片始终在本机生成。`;
 }
@@ -172,18 +226,20 @@ function paintEnd(el) {
     el.innerHTML = str;
     return true;
   };
+  // Which provider, and whether it has a key, is not known until the first state arrives.
+  if (!S.state) return set('');
   if (!keySet()) {
     return set(h`${m ? priceRow : ''}
       <div class="setup card">
-        <div class="t"><span class="dot cloud"></span>视频要用 Venice 的 API，还没有填 key</div>
-        <ol><li>在 <a href="https://venice.ai" target="_blank" rel="noopener noreferrer">venice.ai</a> 注册并充值（最低 $5）</li><li>在 Settings → API 新建一个 key</li><li>${publicMode ? h`在<a href="#settings">设置</a>里粘贴，${accessMode() ? '登录超过 10 分钟要先重新用 Google 验证' : '要再输一次当前口令'}；只保存在服务器上` : '粘贴到这里，只保存在这台 Mac 上'}</li></ol>
+        <div class="t"><span class="dot cloud"></span>视频要用 ${provider().name} 的 API，还没有填 key</div>
+        <ol>${keySteps()}<li>${publicMode ? h`在<a href="#settings">设置</a>里粘贴，${accessMode() ? '登录超过 10 分钟要先重新用 Google 验证' : '要再输一次当前口令'}；只保存在服务器上` : '粘贴到这里，只保存在这台 Mac 上'}</li></ol>
         ${local && !publicMode ? h`<div class="row" style="flex-wrap:nowrap"><input class="field small" type="password" data-key placeholder="粘贴 API key" autocomplete="off" style="flex:1;min-width:0"><button class="btn" data-act="save-key">保存并测试</button></div>`
           : publicMode ? '' : h`<p class="note">保存 key 只能在这台 Mac 上操作。</p>`}
         <p class="note" style="margin-top:10px">写作和图片不需要它，照常可用。</p>
       </div>`);
   }
   const prompt = $('[data-prompt]', root).value.trim();
-  const ready = m && prompt && quote.value !== null && !quote.loading && !submitting;
+  const ready = m && prompt && quote.value !== null && !quote.loading && !submitting && (mode() === 't2v' || frameId());
   return set(h`
     ${m ? h`<div class="out"><span class="dot cloud"></span><span>${outText(m)}</span></div>` : ''}
     ${priceRow}
@@ -231,7 +287,9 @@ async function submit(overBudgetOk = false) {
   renderEnd();
   try {
     await api('POST', '/api/videos', {
-      asset_id: mode() === 'i2v' ? selected : undefined, prompt, model: m.id, duration: choice.duration,
+      // Whose models and price this page is showing: the server refuses when it is not the one in use.
+      provider: catalog.provider || provider().id,
+      asset_id: mode() === 'i2v' ? frameId() || undefined : undefined, prompt, model: m.id, duration: choice.duration,
       resolution: m.resolutions.length ? choice.resolution : undefined,
       audio: m.audio_configurable ? choice.audio : undefined,
       aspect_ratio: mode() === 't2v' && m.aspect_ratios.length ? choice.aspect : undefined,
@@ -255,10 +313,10 @@ async function saveKey() {
   const key = $('[data-key]', root)?.value.trim();
   if (!key) return;
   try {
-    await api('PUT', '/api/settings/venice-key', { key });
-    const t = await api('POST', '/api/settings/venice-key/test', {});
-    if (t.ok) toast('key 已保存，测试通过。');
-    else toast(t.code === 'key_invalid' ? 'key 已保存，但 Venice 不接受它。可以在设置里换一个。' : 'key 已保存，但现在连不上 Venice，稍后在设置里再测一次。', true, 6000);
+    await api('PUT', '/api/settings/video-key', { key });
+    const t = await api('POST', '/api/settings/video-key/test', {});
+    if (t.ok) toast(keyTestText(t, { saved: true }));
+    else toast(`${keyTestText(t, { saved: true })}${t.code === 'key_invalid' ? '可以在设置里换一个。' : '稍后在设置里再测一次。'}`, true, 6000);
   } catch (e) { toast(e.message, true); }
 }
 
@@ -278,22 +336,31 @@ function runTile(j) {
   if (!j.paid) return h`<div class="tile run" data-job="${j.id}" style="aspect-ratio:${tileAr(j)}">${raw(ring(0.2, true, true))}<b>${p.retry_in_ms ? '模型忙，稍后重试提交' : '提交中…'}</b>${money(j.quote_usd)}</div>`;
   const el = videoElapsed(j);
   const avg = p.average_ms;
-  return h`<div class="tile run" data-job="${j.id}" style="aspect-ratio:${tileAr(j)}">${raw(ring(avg ? Math.min(0.97, el / avg) : 0.1, true))}<b>${p.phase === 'saving' ? '保存中…' : `生成中 · ${clock(el)}`}</b>${avg ? `通常 ${spoken(avg)}` : '　'}<span class="note">关掉页面也会继续</span></div>`;
+  // The provider's own progress figure when it gives one, the usual time otherwise; whichever is further.
+  const frac = Math.max(avg ? el / avg : 0, p.percent ? p.percent / 100 : 0);
+  return h`<div class="tile run" data-job="${j.id}" style="aspect-ratio:${tileAr(j)}">${raw(ring(frac ? Math.min(0.97, frac) : 0.1, true))}<b>${p.phase === 'saving' ? '保存中…' : `生成中 · ${clock(el)}`}</b>${avg ? `通常 ${spoken(avg)}` : '　'}<span class="note">关掉页面也会继续</span></div>`;
 }
 
 function failTile(j) {
   const code = j.error_code;
   const acts = [];
-  if (code === 'content_rejected') acts.push(h`<button data-act="models">换个模型</button>`);
-  if (code === 'insufficient_balance') acts.push(h`<a href="https://venice.ai/settings/api" target="_blank" rel="noopener noreferrer">充值</a>`);
+  const refused = code === 'content_rejected' || code === 'upstream_rejected';
+  const topup = topupUrl(j.params?.provider);
+  if (refused) acts.push(h`<button data-act="models">换个模型</button>`);
+  if (code === 'insufficient_balance' && topup) acts.push(h`<a href="${topup}" target="_blank" rel="noopener noreferrer">充值</a>`);
   if (code === 'key_invalid') acts.push(h`<a href="#settings">去设置</a>`);
   if (code === 'timeout') acts.push(h`<button data-retry="${j.id}">再查一次</button>`);
-  else if (!['content_rejected', 'expired'].includes(code)) acts.push(h`<button data-retry="${j.id}">${j.paid ? '再查一次' : '重试'}</button>`);
+  else if (!refused && code !== 'expired' && code !== 'provider_changed') acts.push(h`<button data-retry="${j.id}">${j.paid ? '再查一次' : '重试'}</button>`);
   acts.push(h`<button data-dismiss="${j.id}">关闭</button>`);
   const sugg = j.progress?.suggested_prompt;
+  // What the service itself said, when it said something: its words, shown as they came. Venice's tile stays as it was.
+  const detail = (j.params?.provider || 'venice') === 'venice' ? null : j.progress?.detail;
+  const topupHint = code === 'insufficient_balance' ? topupNote(j.params?.provider) : '';
   return h`<div class="tile fail" data-job="${j.id}" style="aspect-ratio:${tileAr(j)}"><b>没有做成</b><span>${jobError(j)}</span>
+    ${detail ? h`<span class="said" title="${detail}">${String(detail).slice(0, 200)}</span>` : ''}
     ${code === 'submit_unknown' ? h`<span class="note">重试会重新提交，可能重复收费。</span>` : ''}
-    ${sugg ? h`<span class="note">Venice 建议的写法：</span><span class="sugg">${sugg}</span><button data-use-sugg="${j.id}">填进动作描述</button>` : ''}
+    ${topupHint ? h`<span class="note">${topupHint}</span>` : ''}
+    ${sugg ? h`<span class="note">${providerName(j.params?.provider)} 建议的写法：</span><span class="sugg">${sugg}</span><button data-use-sugg="${j.id}">填进动作描述</button>` : ''}
     <div class="acts">${acts}</div></div>`;
 }
 
@@ -352,13 +419,16 @@ function onJob(job, prev) {
 function modelMenu(anchor) {
   const list = models();
   const priv = list.filter((m) => m.privacy === 'private');
-  const anon = list.filter((m) => m.privacy !== 'private');
+  const relayed = list.filter((m) => m.privacy === 'relayed');
+  const anon = list.filter((m) => m.privacy !== 'private' && m.privacy !== 'relayed');
+  const pv = provider();
   const frame = mode() === 'i2v' ? frames.find((f) => f.id === selected) : null;
   const tooSmall = (m) => frame && m.min_short_side && Math.min(frame.width, frame.height) < m.min_short_side;
   const item = (m) => ({ label: m.name, sub: `${secs(m.default_duration)} 秒 ${m.quote5 !== null ? money(m.quote5) : '—'}${m.default_resolution ? ` · ${m.default_resolution}` : ''}${tooSmall(m) ? ` · 这张首帧太小（短边要 ≥ ${m.min_short_side}）` : ''}`, on: model()?.id === m.id, tags: [String(privacyTag(m))], onClick: () => { choice[mode()] = m.id; renderModelPart(); renderEnd(); requote(); } });
   openMenu(anchor, [
     ...(priv.length ? [{ header: '不留存（Venice private）' }, ...priv.map(item)] : []),
     ...(anon.length ? [{ header: '匿名转发：上游厂商看得到内容并可能留存' }, ...anon.map(item)] : []),
+    ...(relayed.length ? [{ header: `经 ${pv.name} 转给上游的模型服务${pv.retention_days ? `；成片在 ${pv.name} 留存 ${pv.retention_days} 天` : ''}` }, ...relayed.map(item)] : []),
   ], { width: Math.min(380, innerWidth - 16) });
 }
 

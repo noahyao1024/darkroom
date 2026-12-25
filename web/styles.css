@@ -182,6 +182,8 @@ body.blur .media video.player { filter: none; }
 .tile.fail .acts { display: flex; gap: 14px; flex-wrap: wrap; justify-content: center; }
 .tile.fail .acts > * { color: var(--text); font-weight: 550; }
 .tile.fail .sugg { font: 11.5px/1.5 var(--mono); color: var(--text-3); max-height: 5.5em; overflow: hidden; }
+/* What the video service said about a failure: whole lines only, the rest on hover. */
+.tile.fail .said { font: 11.5px/1.5 var(--mono); color: var(--text-3); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; }
 .ring { width: 54px; height: 54px; transform: rotate(-90deg); stroke-width: 3; }
 .ring .bg { stroke: var(--line); } .ring .fg { stroke: var(--local); stroke-dasharray: 138.2; transition: stroke-dashoffset .8s linear; }
 .ring.cloud .fg { stroke: var(--cloud); }

@@ -112,9 +112,21 @@ export function when(t) {
 }
 export const secs = (d) => String(d || '').replace(/s$/, '');
 
+// ── video providers (design §5.4) ────────────────────────────────────────
+// A job or an asset says which one it went to; those from before there was a choice are Venice's.
+const PROVIDERS = {
+  venice: { name: 'Venice' },
+  // Charged when the clip completes: a refusal or a failure costs nothing, so nothing is "refunded".
+  openuncensored: { name: 'OpenUncensored', paysOnCompletion: true },
+};
+export const providerName = (id) => PROVIDERS[id || 'venice']?.name || String(id);
+
 // ── job error texts (design §3.4, §4) ───────────────────────────────────
 export function jobError(job) {
   const c = job.error_code;
+  const pid = job.params?.provider || 'venice';
+  const name = providerName(pid);
+  const unpaid = !!PROVIDERS[pid]?.paysOnCompletion;
   const T = {
     image_crashed: '出图中断了，可能是内存不够（别的程序在用文字模型）。',
     mflux_missing: '找不到出图程序（mflux）。',
@@ -129,17 +141,23 @@ export function jobError(job) {
     ollama_error: '文字模型出错了。',
     model_missing: 'Ollama 里没有这个文字模型，去设置里换一个。',
     message_gone: '这条消息已经删除了。',
-    content_rejected: job.refunded ? '模型提供方拒绝了这段内容，费用已退回。可以换一个模型再试。' : '模型提供方拒绝了这段内容。可以换一个模型再试。',
-    insufficient_balance: 'Venice 余额不足。',
-    key_invalid: 'Venice 不接受这个 API key。',
-    no_key: '还没有填 Venice 的 API key。',
+    content_rejected: unpaid ? '模型提供方拒绝了这段内容，没有收费。可以换一个模型再试。'
+      : job.refunded ? '模型提供方拒绝了这段内容，费用已退回。可以换一个模型再试。' : '模型提供方拒绝了这段内容。可以换一个模型再试。',
+    upstream_rejected: `${name} 的上游拒绝了这次请求，没有收费。不会自动再试；可以换一个模型，或者改动后重新生成。`,
+    generation_failed: `这段没有生成出来，${name} 不收费。可以重试。`,
+    insufficient_balance: `${name} 余额不足。`,
+    key_invalid: `${name} 不接受这个 API key。`,
+    no_key: `还没有填 ${name} 的 API key。`,
     timeout: '等了很久还没有结果。',
-    expired: 'Venice 上的结果已经过期或被删除。',
+    expired: `${name} 上的结果已经过期或被删除。`,
+    not_found: `${name} 上查不到这段视频。只有提交时用的那个 key 看得到它：如果换过 key，换回原来的，再点「再查一次」。`,
+    provider_changed: `这段视频当时是要交给 ${name} 的，还没提交视频服务就换了：没有提交，也没有收费。请在视频页重新生成。`,
     overloaded: '这个模型现在太忙了，稍后再试。',
-    network: '连不上 Venice。',
-    upstream: 'Venice 出错了。',
-    bad_request: 'Venice 不接受这次请求。',
-    submit_unknown: '提交途中服务重启了，不确定 Venice 有没有收到。',
+    network: `连不上 ${name}。`,
+    upstream: `${name} 出错了。`,
+    bad_request: `${name} 不接受这次请求。`,
+    submit_unknown: `提交没有得到答复（服务重启了，或者连接断了），不确定 ${name} 有没有收到。`,
+    provider_unavailable: '这段视频交给了另一个视频服务，这个版本不认识它。',
     frame_missing: '首帧图片已经删除了。',
     model_unavailable: '这个模型现在不可用。',
     guard: job.progress?.guard || '这里不生成任何包含未成年人的图片或视频。',

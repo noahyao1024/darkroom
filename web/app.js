@@ -2,6 +2,7 @@
 import { $, $$, h, raw, put, api, setAuthHandler, ICON, ACCESS_LOGOUT, clock, leftText, spoken, money, jobError } from './util.js';
 import { S, on, fire, upsertJob, active, recent, localQueue, localRunning, cloudRunning, queueEtas, imageRemaining, imageFraction, statusInfo, videoElapsed, textModelName, keySet, spend, startsIn, isRemote, localWord, remoteInfo, accessMode } from './store.js';
 import { openDialog, toast } from './ui.js';
+import { provider, providerName } from './provider.js';
 import { VIEWS, parseHash, go } from './nav.js';
 import * as write from './write.js';
 import * as image from './image.js';
@@ -118,18 +119,20 @@ function localCard() {
 
 function cloudCard() {
   const { spent, budget } = spend();
-  if (!keySet()) return h`<div class="card"><div class="t"><span class="dot idle"></span>Venice · 未配置</div><div class="d">填入 API key 后可用 · <a href="#settings">去设置</a></div></div>`;
+  const { name } = provider();
   const vids = cloudRunning();
   if (vids.length) {
     const v = vids[0];
     const el = videoElapsed(v);
     const avg = v.progress?.average_ms;
-    const frac = avg ? Math.min(0.97, el / avg) : 0;
-    return h`<div class="card"><div class="t"><span class="dot cloud"></span>Venice · 生成中${vids.length > 1 ? ` ${vids.length} 段` : ''}</div>
+    const frac = Math.min(0.97, Math.max(avg ? el / avg : 0, v.progress?.percent ? v.progress.percent / 100 : 0));
+    // A video still being collected says where it was sent: that may not be the provider in use now (design §5.4).
+    return h`<div class="card"><div class="t"><span class="dot cloud"></span>${providerName(v.params?.provider)} · 生成中${vids.length > 1 ? ` ${vids.length} 段` : ''}</div>
       <div class="d">已 ${clock(el)}${avg ? ` · 通常 ${clock(avg)}` : ''} · 本月 ${money(spent)} / ${money(budget)}</div>
       <div class="bar cloud"><i style="width:${Math.round(frac * 100)}%"></i></div></div>`;
   }
-  return h`<div class="card"><div class="t"><span class="dot cloud"></span>Venice</div><div class="d">本月 ${money(spent)} / 预算 ${money(budget)}</div></div>`;
+  if (!keySet()) return h`<div class="card"><div class="t"><span class="dot idle"></span>${name} · 未配置</div><div class="d">填入 API key 后可用 · <a href="#settings">去设置</a></div></div>`;
+  return h`<div class="card"><div class="t"><span class="dot cloud"></span>${name}</div><div class="d">本月 ${money(spent)} / 预算 ${money(budget)}</div></div>`;
 }
 
 const kindLabel = (j) => ({ chat: j.status === 'running' ? '回复中' : '回复', draft: j.label, image: '图片', video: '视频' }[j.kind]);
@@ -398,7 +401,7 @@ function maybeNotice() {
     body: h`<p>暗房有两条写进程序的规则，没有开关：</p>
       <ul><li><b>不涉及未成年人。</b>图片和视频的提示词里只要出现未成年人就会被拒绝，不分场景。</li>
       <li><b>不涉及真实的人。</b>不能上传外部图片；写作模型不写真实、可辨认的人。</li></ul>
-      <p>${isRemote() ? '文字和图片在你自己的模型机上生成。' : '文字和图片始终在这台 Mac 上生成。'}<b>视频这一步会把首帧图片和动作描述发给第三方（Venice）</b>，按次计费。</p>`,
+      <p>${isRemote() ? '文字和图片在你自己的模型机上生成。' : '文字和图片始终在这台 Mac 上生成。'}<b>视频这一步会把首帧图片和动作描述发给第三方（${provider().name}）</b>，按次计费。</p>`,
     actions: [{ label: '知道了', kind: 'primary', onClick: () => api('PUT', '/api/settings', { onboarded: true }).then((r) => { S.settings = r.settings; }).catch(() => {}) }],
   });
 }
