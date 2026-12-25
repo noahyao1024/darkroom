@@ -7,7 +7,7 @@ import { initLog, log } from './log.mjs';
 import { Queues } from './queue.mjs';
 import { Ollama, textHandlers, PRESETS, DEFAULT_TEXT_MODEL, displayModel } from './text.mjs';
 import { imageHandler, remoteImageHandler } from './image.mjs';
-import { createProvider } from './video/provider.mjs';
+import { createProviders, publicInfo } from './video/provider.mjs';
 import { videoHandler } from './video/job.mjs';
 import { createAuth } from './auth.mjs';
 import { emit } from './bus.mjs';
@@ -38,6 +38,8 @@ export const DEFAULT_SETTINGS = {
   account_price: null,
 };
 const PUBLIC_KEYS = Object.keys(DEFAULT_SETTINGS);
+// The video defaults name one provider's models. Each provider keeps its own (design §5.4).
+const VIDEO_KEYS = ['video_model', 'video_model_t2v', 'video_duration', 'video_resolution'];
 
 export function createApp(cfg) {
   fs.mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
@@ -54,16 +56,25 @@ export function createApp(cfg) {
   // The picture model's own listing, when it is not the same gateway as the text.
   const imageModels = remote && (ollama.mode !== 'openai' || ollama.v1Url !== cfg.imageApiUrl || cfg.imageApiKey !== cfg.llmApiKey)
     ? new Ollama(cfg.imageApiUrl, { apiKey: cfg.imageApiKey, mode: 'openai', remote }) : null;
-  const provider = createProvider({ baseUrl: cfg.veniceUrl, getKey: () => secrets.veniceKey() });
+  // Each video service is only ever handed its own key (design §5.4).
+  const providers = createProviders({
+    active: cfg.videoProvider,
+    venice: { baseUrl: cfg.veniceUrl, getKey: () => secrets.key('venice_key') },
+    openuncensored: { baseUrl: cfg.openUncensoredUrl, getKey: () => secrets.key('openuncensored_key') },
+  });
+  const provider = providers.active;
+  const videoKey = (p = provider) => secrets.keyStatus(p.info.secret);
   let listenPort = cfg.port;
   const auth = createAuth({ store, secrets, port: () => listenPort, allowedHosts: cfg.allowedHosts, trustProxy: cfg.trustProxy, publicUrl: cfg.publicUrl, access: cfg.access });
   // scripts/setup.mjs reads this to refuse when the server signs people in with Cloudflare Access.
   store.setSetting('auth_mode', auth.accessMode ? 'cloudflare-access' : undefined);
 
-  const defaults = { ...DEFAULT_SETTINGS, text_model: cfg.defaultTextModel || DEFAULT_TEXT_MODEL };
+  const defaults = { ...DEFAULT_SETTINGS, ...provider.info.defaults, text_model: cfg.defaultTextModel || DEFAULT_TEXT_MODEL };
+  // Venice's video defaults stay where they always were, so going back to it finds them untouched.
+  const settingKey = (k) => (VIDEO_KEYS.includes(k) && provider.id !== 'venice' ? `${provider.id}.${k}` : k);
   const settings = () => {
     const s = {};
-    for (const k of PUBLIC_KEYS) s[k] = store.getSetting(k, defaults[k]);
+    for (const k of PUBLIC_KEYS) s[k] = store.getSetting(settingKey(k), defaults[k]);
     return s;
   };
 
@@ -125,7 +136,8 @@ export function createApp(cfg) {
         ...(remote ? { remote: true, ...remoteStatus } : {}),
       },
       cloud: {
-        configured: secrets.keyStatus().set,
+        configured: videoKey().set,
+        provider: publicInfo(provider.info),
         spent_month: store.monthSpend(monthStart()),
         budget: Number(s.budget_usd),
       },
@@ -192,7 +204,7 @@ export function createApp(cfg) {
   const handlers = {
     ...textHandlers({ store, ollama, settings, emitToken: (t) => emit('token', t), onPost: (id) => postsChanged([id]) }),
     image: remote ? remoteImageHandler({ store, cfg, onAsset }) : imageHandler({ store, ollama, cfg, onAsset }),
-    video: videoHandler({ store, provider, cfg, onAsset }),
+    video: videoHandler({ store, providerOf: providers.of, activeId: provider.id, cfg, onAsset }),
   };
   const queues = new Queues({
     store, handlers,
@@ -207,7 +219,7 @@ export function createApp(cfg) {
   let modelTimer = null;
 
   return {
-    cfg, store, secrets, ollama, provider, auth, queues, settings, getState, publicJob, publicAsset, publicPost, pushState, postsChanged, refreshModels, refreshRemote,
+    cfg, store, secrets, ollama, provider, providers, videoKey, auth, queues, settings, settingKey, getState, publicJob, publicAsset, publicPost, pushState, postsChanged, refreshModels, refreshRemote,
     setPort: (p) => { listenPort = p; },
     start() {
       queues.recover();
@@ -221,7 +233,7 @@ export function createApp(cfg) {
         modelTimer = setInterval(refreshModels, 5000);
       }
       modelTimer.unref();
-      log('app_started', { port: listenPort });
+      log('app_started', { port: listenPort, provider: provider.id });
     },
     async stop() {
       clearInterval(modelTimer);

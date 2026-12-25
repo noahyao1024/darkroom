@@ -3,7 +3,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const ALLOWED = new Set(['job', 'kind', 'lane', 'status', 'ms', 'code', 'http', 'port', 'host', 'count']);
+// `provider` is a video provider's id (design §5.4): one of the names this version knows, never free text.
+const ALLOWED = new Set(['job', 'kind', 'lane', 'status', 'ms', 'code', 'http', 'port', 'host', 'count', 'provider']);
 let file = null;
 
 export function initLog(dir) {

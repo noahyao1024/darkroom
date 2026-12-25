@@ -57,6 +57,29 @@ export function parseAccess(e, publicUrl) {
   return { mode, teamDomain: team.origin, aud, owners, serviceTokens: list(e.DARKROOM_CF_ACCESS_SERVICE_TOKEN_IDS), certsUrl };
 }
 
+export const VIDEO_PROVIDERS = ['venice', 'openuncensored'];
+
+/**
+ * DARKROOM_VIDEO_PROVIDER (design §5.4): where new videos are sent. Unset is Venice, as it always was.
+ * A name this version does not know stops the server: videos must not go somewhere else by mistake.
+ */
+export function parseVideoProvider(raw) {
+  const v = String(raw || '').trim().toLowerCase();
+  if (!v) return 'venice';
+  if (!VIDEO_PROVIDERS.includes(v)) throw new Error(`DARKROOM_VIDEO_PROVIDER must be one of ${VIDEO_PROVIDERS.join(', ')}, or unset`);
+  return v;
+}
+
+/** An API the key is sent to: https, or plain http on this machine (tests, a local fake). */
+function apiUrl(name, raw) {
+  let u;
+  try { u = new URL(String(raw)); } catch { throw new Error(`${name} is not a URL`); }
+  const local = u.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname);
+  if (u.protocol !== 'https:' && !local) throw new Error(`${name} must start with https://`);
+  if (u.username || u.password || u.search || u.hash) throw new Error(`${name} must be just a base address`);
+  return u.href.replace(/\/+$/, '');
+}
+
 export function loadConfig(overrides = {}) {
   const e = { ...env, ...overrides };
   const publicUrl = parsePublicUrl(e.DARKROOM_PUBLIC_URL);
@@ -88,7 +111,9 @@ export function loadConfig(overrides = {}) {
     mfluxModel: e.MFLUX_MODEL || 'avlp12/CyberRealistic-Z-Image-Turbo-v4-mflux-4bit',
     mfluxBaseModel: e.MFLUX_BASE_MODEL || 'z-image-turbo',
     veniceUrl: (e.VENICE_URL || 'https://api.venice.ai/api/v1').replace(/\/+$/, ''),
-    // Timing knobs; tests shrink them.
+    videoProvider: parseVideoProvider(e.DARKROOM_VIDEO_PROVIDER),
+    openUncensoredUrl: apiUrl('OPENUNCENSORED_URL', e.OPENUNCENSORED_URL || 'https://api.openuncensored.com/v1'),
+    // Timing knobs; tests shrink them. The three video ones keep their first names and hold for either provider.
     venicePollMs: Number(e.DARKROOM_VENICE_POLL_MS || 5000),
     videoMinWaitMs: Number(e.DARKROOM_VIDEO_MIN_WAIT_MS || 10 * 60_000),
     veniceBackoffMs: (e.DARKROOM_VENICE_BACKOFF_MS || '5000,15000,45000').split(',').map(Number),

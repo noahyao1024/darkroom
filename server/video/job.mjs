@@ -1,4 +1,4 @@
-// The cloud lane's `video` job: submit → poll every 5 s → download → save → delete remote (design §4, §5.3).
+// The cloud lane's `video` job: submit → poll every 5 s → download → save → delete remote (design §4, §5.3, §5.4).
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -15,13 +15,26 @@ export const pollLimitMs = (averageMs, minMs = 10 * 60_000) => Math.max(minMs, 4
 
 export const durationSeconds = (d) => Number(String(d).replace(/s$/, '')) || null;
 
-/**
- * deps: { store, provider, cfg, onAsset(asset) }
- */
-export function videoHandler({ store, provider, cfg, onAsset = () => {} }) {
-  const toJobError = (e, extra = {}) => new JobError(e.code || 'network', extra);
+// A provider that says when to come back is believed, up to this long.
+const RETRY_AFTER_CAP_MS = 60_000;
+const DAY = 24 * 3600_000;
 
-  async function submit(ctx) {
+/**
+ * deps: { store, provider, cfg, onAsset(asset), providerOf?, activeId? }
+ * `provider` takes every job. With `providerOf(name)` instead, each job goes to the provider it was
+ * submitted to (`params.provider`), so a video already paid for is collected where it was made
+ * even after the active provider changes (design §5.4). `activeId` names the one provider that takes
+ * new submissions.
+ */
+export function videoHandler({ store, provider: only, providerOf, activeId, cfg, onAsset = () => {} }) {
+  const toJobError = (e, extra = {}) => new JobError(e.code || 'network', extra);
+  const providerFor = (job) => {
+    const provider = providerOf ? providerOf(job.params?.provider) : only;
+    if (!provider) throw new JobError('provider_unavailable');
+    return provider;
+  };
+
+  async function submit(ctx, provider) {
     const p = ctx.job.params;
     const { models } = await provider.listModels().catch(() => ({ models: [] }));
     const model = models.find((m) => m.id === p.model) || p.model_snapshot;
@@ -38,24 +51,29 @@ export function videoHandler({ store, provider, cfg, onAsset = () => {} }) {
       try {
         const r = await provider.submit(model, { prompt: p.prompt, duration: p.duration, resolution: p.resolution, image_url, audio: p.audio, aspect_ratio: p.aspect_ratio });
         // Money is spent from here on. Recording the queue_id comes before anything else.
-        ctx.update({ remote_id: r.queue_id, progress: { ...ctx.job.progress, phase: 'processing', download_url: r.download_url, submitted_at: now(), poll_started: now() } });
+        // `refunded` starts over: this may be a new submission after a clip that failed for free.
+        ctx.update({
+          remote_id: r.queue_id, refunded: 0,
+          progress: { ...ctx.job.progress, phase: 'processing', download_url: r.download_url, submitted_at: now(), poll_started: now(), ...(model.typical_wait_ms ? { average_ms: model.typical_wait_ms } : {}) },
+        });
         log('video_submitted', { job: ctx.job.id });
         return;
       } catch (e) {
         if (e.code === 'overloaded' && attempt < backoff.length) {
-          ctx.progress({ phase: 'submitting', retry_in_ms: backoff[attempt] });
-          await sleep(backoff[attempt], ctx.signal);
+          const wait = Math.max(backoff[attempt], Math.min(Number(e.retry_after_ms) || 0, RETRY_AFTER_CAP_MS));
+          ctx.progress({ phase: 'submitting', retry_in_ms: wait });
+          await sleep(wait, ctx.signal);
           continue;
         }
         if (e.code === 'content_rejected') {
-          throw toJobError(e, { refunded: e.refunded ? 1 : 0, progress: { ...ctx.job.progress, phase: 'failed', suggested_prompt: e.suggested_prompt || null } });
+          throw toJobError(e, { refunded: e.refunded ? 1 : 0, progress: { ...ctx.job.progress, phase: 'failed', suggested_prompt: e.suggested_prompt || null, detail: e.detail || null } });
         }
         throw toJobError(e, { progress: { ...ctx.job.progress, phase: 'failed', detail: e.detail || null } });
       }
     }
   }
 
-  async function save(ctx, body) {
+  async function save(ctx, provider, { body, cost_usd, remote_expires_at }) {
     const p = ctx.job.params;
     const assetId = newId();
     const file = mediaFile(cfg.mediaDir, assetId, 'mp4');
@@ -75,11 +93,13 @@ export function videoHandler({ store, provider, cfg, onAsset = () => {} }) {
     const progress = ctx.job.progress;
     const asset = store.createAsset({
       id: assetId, kind: 'video', file, width: size.width, height: size.height, duration_s: durationSeconds(p.duration),
-      prompt: p.prompt, parent_asset_id: p.asset_id || null, cost_usd: ctx.job.refunded ? null : ctx.job.quote_usd,
+      prompt: p.prompt, parent_asset_id: p.asset_id || null, cost_usd,
       params: {
-        provider: 'venice', model: p.model, model_name: p.model_name, privacy: p.privacy, duration: p.duration,
+        provider: provider.id || 'venice', model: p.model, model_name: p.model_name, privacy: p.privacy, duration: p.duration,
         resolution: p.resolution, audio: p.audio ?? null, aspect_ratio: p.aspect_ratio || null,
         elapsed_ms: now() - (progress.submitted_at || ctx.job.started_at), average_ms: progress.average_ms || null,
+        // Set when the provider keeps its own copy: until when (design §5.4).
+        ...(remote_expires_at ? { remote_expires_at } : {}),
       },
     });
     if (needsQuickLook) {
@@ -90,12 +110,21 @@ export function videoHandler({ store, provider, cfg, onAsset = () => {} }) {
 
   return {
     async run(ctx) {
-      if (!ctx.job.remote_id) await submit(ctx);
+      const provider = providerFor(ctx.job);
+      if (!ctx.job.remote_id) {
+        // Collecting goes where the clip is; creating only goes to the active provider. A job that was
+        // still waiting (or is retried) after the provider changed is not sent to the old one, and not
+        // to the new one either: its model, its price and what the page said belonged to the other.
+        if (activeId && provider.id !== activeId) throw new JobError('provider_changed');
+        await submit(ctx, provider);
+      }
       const { model } = ctx.job.params;
       const queue_id = ctx.job.remote_id;
       if (!ctx.job.progress.poll_started) ctx.progress({ phase: 'processing', poll_started: now() });
 
       let body = null;
+      let charged = null; // what the provider says this clip cost, when it says
+      let expires = null; // until when the provider keeps its copy, when it says
       for (;;) {
         await sleep(cfg.venicePollMs, ctx.signal);
         let r;
@@ -104,10 +133,18 @@ export function videoHandler({ store, provider, cfg, onAsset = () => {} }) {
         } catch (e) {
           if (['overloaded', 'network', 'upstream'].includes(e.code)) r = null; // try again next round
           else if (e.code === 'content_rejected') {
-            throw toJobError(e, { refunded: e.refunded ? 1 : 0, progress: { ...ctx.job.progress, phase: 'failed', suggested_prompt: e.suggested_prompt || null } });
-          } else throw toJobError(e, { progress: { ...ctx.job.progress, phase: 'failed' } });
+            throw toJobError(e, { refunded: e.refunded ? 1 : 0, progress: { ...ctx.job.progress, phase: 'failed', suggested_prompt: e.suggested_prompt || null, detail: e.detail || null } });
+          } else if (e.code === 'generation_failed') {
+            // The clip ended as failed and cost nothing. Its id is of no more use: 「重试」 submits a new one.
+            throw toJobError(e, { remote_id: null, progress: { ...ctx.job.progress, phase: 'failed', detail: e.detail || null } });
+          } else throw toJobError(e, { progress: { ...ctx.job.progress, phase: 'failed', detail: e.detail || null } });
         }
-        if (r?.state === 'video') { body = r.body; break; }
+        if (r?.state === 'video') {
+          body = r.body;
+          if (typeof r.price_usd === 'number') charged = r.price_usd;
+          if (typeof r.expires_at === 'number') expires = r.expires_at;
+          break;
+        }
         if (r?.state === 'completed') {
           const url = r.download_url || ctx.job.progress.download_url;
           if (!url) throw new JobError('upstream');
@@ -116,7 +153,10 @@ export function videoHandler({ store, provider, cfg, onAsset = () => {} }) {
           break;
         }
         if (r?.state === 'processing') {
-          ctx.progress({ phase: 'processing', execution_ms: r.execution_ms, average_ms: r.average_ms ?? ctx.job.progress.average_ms ?? null, at: now() });
+          ctx.progress({
+            phase: 'processing', execution_ms: r.execution_ms, average_ms: r.average_ms ?? ctx.job.progress.average_ms ?? null, at: now(),
+            ...(typeof r.percent === 'number' ? { percent: r.percent } : {}),
+          });
         }
         if (now() - ctx.job.progress.poll_started > pollLimitMs(ctx.job.progress.average_ms, cfg.videoMinWaitMs)) {
           // Keep the queue_id: the money is spent and "再查一次" polls again.
@@ -124,20 +164,26 @@ export function videoHandler({ store, provider, cfg, onAsset = () => {} }) {
         }
       }
 
-      const asset = await save(ctx, body);
+      // The estimate gives way to the charge when the provider reports one: 「本月已用」 counts quote_usd.
+      if (charged !== null && charged !== ctx.job.quote_usd) ctx.update({ quote_usd: charged });
+      const keeps = provider.info?.remote_delete === false;
+      if (keeps && expires === null && provider.info.retention_days) expires = now() + provider.info.retention_days * DAY;
+      const asset = await save(ctx, provider, { body, cost_usd: ctx.job.refunded ? null : ctx.job.quote_usd, remote_expires_at: keeps ? expires : null });
+      let removed = false;
       try {
-        await provider.cleanup({ queue_id, model, download_url: ctx.job.progress.download_url });
+        removed = (await provider.cleanup({ queue_id, model, download_url: ctx.job.progress.download_url })) !== false;
       } catch (e) {
         log('video_cleanup_failed', { job: ctx.job.id, code: e.code || 'error' });
       }
       onAsset(asset);
-      return { asset_id: asset.id, progress: { ...ctx.job.progress, phase: 'done', remote_deleted: true } };
+      return { asset_id: asset.id, progress: { ...ctx.job.progress, phase: 'done', remote_deleted: removed, ...(keeps && expires ? { remote_expires_at: expires } : {}) } };
     },
 
-    // A rejection stays rejected (no rewording, no resubmitting), an expired clip is gone.
+    // A rejection stays rejected (no rewording, no resubmitting), an expired clip is gone, and a job
+    // made for a provider that is no longer the active one is made again from the page.
     // Everything else: with a queue_id poll again, without one submit again.
     canRetry(job) {
-      return job.error_code !== 'content_rejected' && job.error_code !== 'expired';
+      return !['content_rejected', 'upstream_rejected', 'expired', 'provider_changed'].includes(job.error_code);
     },
   };
 }

@@ -9,6 +9,8 @@
 // Models whose id contains "longcat" answer COMPLETED + download_url instead of an MP4 body.
 import http from 'node:http';
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 
 export const GOOD_KEY = 'vk-test-GOOD-key-k3Qa';
@@ -148,8 +150,9 @@ export async function startFakeVenice({ port = 0, mp4File, processingPolls = 2, 
   };
 }
 
+// Only when this file is the one being run: the other fake imports it for the sample MP4.
 const i = process.argv.indexOf('--serve');
-if (i >= 0) {
+if (i >= 0 && path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
   const mi = process.argv.indexOf('--mp4');
   const fake = await startFakeVenice({ port: Number(process.argv[i + 1] || 4399), mp4File: mi >= 0 ? process.argv[mi + 1] : undefined, processingPolls: 6 });
   process.stdout.write(`fake Venice on ${fake.url} (key: ${GOOD_KEY})\n`);
