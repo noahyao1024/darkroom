@@ -7,6 +7,7 @@
 //   [422-later] → rejected while processing    [429x2] → overloaded twice, then accepted
 //   [slow] → never finishes                    [expire] → retrieve answers 404
 //   [cut] → the MP4 breaks off half-way the first time it is fetched, and comes whole after that
+//   [short] → the first time, a complete answer that carries only half the MP4
 // Models whose id contains "longcat" answer COMPLETED + download_url instead of an MP4 body.
 import http from 'node:http';
 import fs from 'node:fs';
@@ -126,6 +127,7 @@ export async function startFakeVenice({ port = 0, mp4File, processingPolls = 2, 
       }
       if (j.viaUrl) return json(200, { status: 'COMPLETED' });
       if (body.delete_media_on_completion) state.deleted.add(body.queue_id);
+      if (j.body.prompt.includes('[short]') && !j.cut) { j.cut = true; res.writeHead(200, { 'Content-Type': 'video/mp4' }); return res.end(mp4.subarray(0, mp4.length >> 1)); }
       res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': mp4.length });
       if (j.body.prompt.includes('[cut]') && !j.cut) { j.cut = true; return res.write(mp4.subarray(0, mp4.length >> 1), () => req.socket.destroy()); }
       return res.end(mp4);

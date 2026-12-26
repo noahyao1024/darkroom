@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { JobError } from '../queue.mjs';
-import { jpegDataUrl, makeVideoThumb, mediaFile, mp4Size, thumbPath } from '../media.mjs';
+import { isMp4, jpegDataUrl, makeVideoThumb, mediaFile, mp4Size, mp4Whole, thumbPath } from '../media.mjs';
 import { log } from '../log.mjs';
 import { newId, now, sleep } from '../util.mjs';
 
@@ -27,7 +27,8 @@ const DAY = 24 * 3600_000;
  * new submissions.
  */
 export function videoHandler({ store, provider: only, providerOf, activeId, cfg, onAsset = () => {} }) {
-  const toJobError = (e, extra = {}) => new JobError(e.code || 'network', extra);
+  // A provider's own code, or "network" for anything else it threw (a DOMException's `code` is a number).
+  const toJobError = (e, extra = {}) => new JobError(typeof e?.code === 'string' && e.code ? e.code : 'network', extra);
   const providerFor = (job) => {
     const provider = providerOf ? providerOf(job.params?.provider) : only;
     if (!provider) throw new JobError('provider_unavailable');
@@ -89,8 +90,15 @@ export function videoHandler({ store, provider: only, providerOf, activeId, cfg,
       const how = [e?.cause?.code, e?.code, e?.name].find((x) => typeof x === 'string' && x)?.replace(/[^\w.-]/g, '').slice(0, 40);
       throw new JobError('download_failed', { progress: { ...ctx.job.progress, phase: 'failed', detail: how || null } });
     }
+    const buf = await fsp.readFile(part);
+    // A transfer can end early and still call itself complete. The file says so itself: nothing at all,
+    // or an MP4 whose boxes run past its end. That is not kept either, and above all not taken as the
+    // reason to delete the whole one that is still with the provider.
+    if (!buf.length || (isMp4(buf) && !mp4Whole(buf))) {
+      await fsp.rm(part, { force: true }).catch(() => {});
+      throw new JobError('download_failed', { progress: { ...ctx.job.progress, phase: 'failed', detail: '文件不完整' } });
+    }
     await fsp.rename(part, file);
-    const buf = await fsp.readFile(file);
     const frame = p.asset_id ? store.getAsset(p.asset_id) : null;
     const size = mp4Size(buf) || (frame ? { width: frame.width, height: frame.height } : {});
     // Cover: the first frame's thumbnail; for text-to-video, Quick Look in the background.

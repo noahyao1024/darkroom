@@ -136,9 +136,22 @@ function retryAfterMs(res) {
   return Number.isFinite(n) && n > 0 ? Math.min(n * 1000, RETRY_AFTER_CAP_MS) : 0;
 }
 
+// Their words are shown as they came, except what could be a secret said back to us: a key, a bearer
+// token, an inline file, the query of a link (a signed one works for whoever holds it).
+const scrub = (s) => String(s)
+  .replace(/\bou-[\w-]{6,}/g, '[key]')
+  .replace(/\b(bearer)\s+[^\s"',;]+/gi, '$1 [key]')
+  .replace(/data:[\w/+.-]*;base64,[\w+/=]*/gi, '[data]')
+  .replace(/(https?:\/\/[^\s?"'<>]+)\?[^\s"'<>]*/gi, '$1?…');
+/** The same, and the key in use whatever it looks like. */
+const withoutKey = (err, key) => {
+  if (key && typeof err.detail === 'string') err.detail = err.detail.split(key).join('[key]');
+  return err;
+};
+
 function errorFor(res, info, phase) {
   const { status } = res;
-  const detail = [info.code, info.message].filter(Boolean).join(': ').slice(0, 200) || null;
+  const detail = scrub([info.code, info.message].filter(Boolean).join(': ')).slice(0, 200) || null;
   // Their upstream said no to the request itself, and the status is relayed as it came: it is not
   // about this key or its credit. Neither kind is ever sent again or reworded (design §6.4).
   if (info.code === 'upstream_rejected_request') {
@@ -187,7 +200,7 @@ function failure(video) {
   const code = text ? '' : `${str(e?.code)} ${str(e?.type)}`;
   const message = text ? e : str(e?.message);
   const words = text ? e : [str(e?.code), str(e?.type), str(e?.message)].filter(Boolean).join(': ');
-  return new ProviderError(aboutContent(code, message) ? 'content_rejected' : 'generation_failed', { refunded: true, detail: words.slice(0, 200) || null });
+  return new ProviderError(aboutContent(code, message) ? 'content_rejected' : 'generation_failed', { refunded: true, detail: scrub(words).slice(0, 200) || null });
 }
 
 const isMp4 = (head) => head.length >= 8 && String.fromCharCode(...head.subarray(4, 8)) === 'ftyp';
@@ -195,8 +208,23 @@ const isMp4 = (head) => head.length >= 8 && String.fromCharCode(...head.subarray
 // For saying what an answer looked like when it was not what the reference describes, without
 // repeating anything that was in it: the names of its fields, or one short word of theirs.
 const fieldNames = (o) => (o && typeof o === 'object' && !Array.isArray(o) ? Object.keys(o).filter((k) => /^[\w.-]{1,32}$/.test(k)).slice(0, 12).join(', ') : '');
-const word = (x) => (typeof x === 'string' && x ? x.slice(0, 40).replace(/[^\w./+-]/g, '?') : null);
+const word = (x) => {
+  const m = typeof x === 'string' ? /^[\w./+-]{1,40}/.exec(x) : null;
+  return m ? (m[0].length < x.length ? `${m[0]}…` : m[0]) : null;
+};
 const KNOWN_STATES = new Set(['queued', 'in_progress', 'completed']);
+
+/**
+ * A request that ended without an answer, or with one that broke off after its first line (`status` is
+ * set then). Only the kind of failure is kept: nothing of the request is in it.
+ */
+function noAnswer(e, phase, timeout, status) {
+  const code = word(e?.cause?.code);
+  const how = neverSent(e) ? '没有连上' : e?.name === 'TimeoutError' ? `${Math.round(timeout / 1000)} 秒没有答复` : `连接中断${code ? `（${code}）` : ''}`;
+  // A create request that got no answer may still have been taken: say so instead of "not sent".
+  if (phase === 'submit' && !neverSent(e)) return new ProviderError('submit_unknown', { detail: status ? `答复没有收全（HTTP ${status}）：${how}` : `没有等到答复：${how}` });
+  return new ProviderError('network', STEP[phase] ? { detail: `${STEP[phase]}时${how}` } : {});
+}
 
 /** The first bytes of a body, and the body again with them put back. */
 async function peek(body, want = 12) {
@@ -239,20 +267,22 @@ export function createOpenUncensored({ baseUrl, getKey, fetch: fetchImpl = globa
     try {
       res = await fetchImpl(baseUrl + path, { method, headers, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeout) });
     } catch (e) {
-      // How it ended without an answer. Only the kind of failure: nothing of the request is in it.
-      const code = word(e?.cause?.code);
-      const how = neverSent(e) ? '没有连上' : e?.name === 'TimeoutError' ? `${Math.round(timeout / 1000)} 秒没有答复` : `连接中断${code ? `（${code}）` : ''}`;
-      // A create request that got no answer may still have been taken: say so instead of "not sent".
-      if (phase === 'submit' && !neverSent(e)) throw new ProviderError('submit_unknown', { detail: `没有等到答复：${how}` });
-      throw new ProviderError('network', STEP[phase] ? { detail: `${STEP[phase]}时${how}` } : {});
+      throw noAnswer(e, phase, timeout);
     }
-    if (!res.ok) throw errorFor(res, await readError(res), phase);
+    if (!res.ok) throw withoutKey(errorFor(res, await readError(res), phase), headers.Authorization?.slice('Bearer '.length));
     return res;
+  }
+
+  /** What an answer says, or null when it is not JSON. One that broke off part-way is a failed request, and says so. */
+  async function said(res, phase, timeout) {
+    let text;
+    try { text = await res.text(); } catch (e) { throw noAnswer(e, phase, timeout, res.status); }
+    try { return JSON.parse(text); } catch { return null; }
   }
 
   async function fetchModels() {
     const res = await call('/videos/models');
-    const raw = (await res.json())?.data;
+    const raw = (await said(res))?.data;
     if (!Array.isArray(raw)) throw new ProviderError('upstream');
     return { fetched_at: Date.now(), models: sortModels(raw.filter(isSelectable).map(normalizeModel)) };
   }
@@ -279,7 +309,7 @@ export function createOpenUncensored({ baseUrl, getKey, fetch: fetchImpl = globa
 
     async submit(model, params) {
       const res = await call('/videos', { method: 'POST', body: submitBody(model, params), auth: true, phase: 'submit', timeout: 120_000 });
-      const v = await res.json().catch(() => null);
+      const v = await said(res, 'submit', 120_000);
       // Accepted, but with no id to ask about: it may be running all the same.
       if (typeof v?.id !== 'string' || !v.id) {
         const fields = fieldNames(v);
@@ -290,15 +320,16 @@ export function createOpenUncensored({ baseUrl, getKey, fetch: fetchImpl = globa
 
     async poll({ queue_id, model }) {
       const id = encodeURIComponent(queue_id);
-      const v = await (await call(`/videos/${id}`, { auth: true, phase: 'retrieve' })).json().catch(() => null);
-      if (v?.status === 'failed') throw failure(v);
+      const v = await said(await call(`/videos/${id}`, { auth: true, phase: 'retrieve' }), 'retrieve', 60_000);
+      if (v?.status === 'failed') throw withoutKey(failure(v), getKey());
       const waiting = {
         state: 'processing', execution_ms: null,
         average_ms: cache?.models.find((m) => m.id === model)?.typical_wait_ms ?? null,
         percent: Number.isFinite(v?.progress) ? Math.max(0, Math.min(100, v.progress)) : null,
         // A state the reference does not name is waited for like any other. If the wait runs out on it,
         // this is what the tile says, so that it is not just "no result" (design §5.4).
-        note: KNOWN_STATES.has(v?.status) ? null : v === null ? '查询的答复不是 JSON' : `状态不在文档里：${word(v.status) ?? '没有 status 字段'}`,
+        note: KNOWN_STATES.has(v?.status) ? null : v === null ? '查询的答复不是 JSON'
+          : `状态不在文档里：${typeof v.status === 'string' && v.status ? word(v.status) ?? '…' : '没有 status 字段'}`,
       };
       if (v?.status !== 'completed') return waiting;
       // Through the API with the key, never `ou.download_url`: that link works for anyone who holds it.
@@ -316,7 +347,8 @@ export function createOpenUncensored({ baseUrl, getKey, fetch: fetchImpl = globa
       if (!type.includes('video/')) {
         const notVideo = () => new ProviderError('upstream', { detail: `成片已完成，但下载到的不是视频（${word(type.split(';')[0].trim()) ?? '没有 Content-Type'}）` });
         if (!body || /^(text\/|application\/(json|xml|problem\+json))/.test(type)) throw notVideo();
-        const { head, stream } = await peek(body);
+        // Its first bytes may never come: that is a download that broke, like any other.
+        const { head, stream } = await peek(body).catch((e) => { throw noAnswer(e, 'content', 300_000); });
         if (!isMp4(head)) { await stream.cancel().catch(() => {}); throw notVideo(); }
         body = stream;
       }
@@ -337,7 +369,7 @@ export function createOpenUncensored({ baseUrl, getKey, fetch: fetchImpl = globa
 
     async testKey(key) {
       try {
-        const j = await (await call('/credits', { auth: true, key })).json().catch(() => null);
+        const j = await said(await call('/credits', { auth: true, key }));
         const left = j?.data?.remaining_usd;
         return typeof left === 'number' ? { ok: true, remaining_usd: left } : { ok: true };
       } catch (e) {

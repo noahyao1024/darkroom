@@ -25,6 +25,7 @@
 //   [odd-state] → the clip stays in a state the reference does not name ("rendering")
 //   [cut] → the MP4 breaks off half-way the first time it is fetched, and comes whole after that
 //   [poll-500x2] → asking about the clip answers 500 twice, then as usual
+//   [short] [empty] → the first time, a complete answer that carries only half the MP4, or none of it
 // A clip belongs to the key that created it: with the other key it is a 404, as on the real one.
 import http from 'node:http';
 import fs from 'node:fs';
@@ -206,6 +207,8 @@ export async function startFakeOpenUncensored({ port = 0, mp4File, processingPol
       if (pr.includes('[html]')) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<html><body>Just a moment...</body></html>'); }
       if (pr.includes('[not-mp4]')) { res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); return res.end(Buffer.from('this is not a video file at all')); }
       if (pr.includes('[no-type]')) { res.writeHead(200, { 'Content-Length': mp4.length }); return res.end(mp4); }
+      if (pr.includes('[short]') && v.contentReads === 1) { res.writeHead(200, { 'Content-Type': 'video/mp4' }); return res.end(mp4.subarray(0, mp4.length >> 1)); }
+      if (pr.includes('[empty]') && v.contentReads === 1) { res.writeHead(200, { 'Content-Type': 'video/mp4' }); return res.end(); }
       if (pr.includes('[cut]') && v.contentReads === 1) {
         res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': mp4.length });
         return res.write(mp4.subarray(0, mp4.length >> 1), () => req.socket.destroy());
