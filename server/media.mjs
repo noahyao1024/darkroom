@@ -92,6 +92,36 @@ export function mp4Size(buf) {
   return null;
 }
 
+/** Whether these bytes start like an MP4 (an `ftyp` box first). */
+export const isMp4 = (buf) => buf.length >= 8 && buf.toString('latin1', 4, 8) === 'ftyp';
+
+/**
+ * Whether an MP4 is all there, as far as its own structure says: its top-level boxes are walked, and the
+ * media (`mdat`) or the index (`moov`, `moof`) must not claim more bytes than the file has, and an index
+ * must be among them. Lenient on purpose about anything else, so that only a file that is plainly cut
+ * short fails: bytes after the last box, or an unknown box that runs over, are not held against it.
+ */
+export function mp4Whole(buf) {
+  let off = 0;
+  let index = false;
+  while (off + 8 <= buf.length) {
+    let size = buf.readUInt32BE(off);
+    const type = buf.toString('latin1', off + 4, off + 8);
+    if (size === 1) {
+      if (off + 16 > buf.length) break;
+      size = Number(buf.readBigUInt64BE(off + 8));
+    } else if (size === 0) size = buf.length - off; // "to the end of the file"
+    const vital = type === 'mdat' || type === 'moov' || type === 'moof';
+    if (size < 8 || off + size > buf.length) {
+      if (vital) return false;
+      break; // not a box we need: stop reading, do not judge
+    }
+    if (type === 'moov' || type === 'moof') index = true;
+    off += size;
+  }
+  return index;
+}
+
 const TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.mp4': 'video/mp4' };
 
 /** Stream a file with Range support and no caching (design §8). */

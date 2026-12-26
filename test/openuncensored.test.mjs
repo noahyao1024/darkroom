@@ -493,27 +493,30 @@ test('a hiccup while asking is asked again, and the reason is only about the las
   await q.stop(); await fake.close();
 });
 
-test('an MP4 that breaks off part-way: nothing half-saved is kept, the tile says so, and 「再查一次」 fetches it again without creating another', async () => {
-  const { fake, store, cfg, q, enqueue, failed, done } = await setup();
-  const partFiles = () => fs.readdirSync(cfg.mediaDir, { recursive: true }).filter((f) => String(f).endsWith('.part'));
-  const broken = await failed(enqueue(CHILI, 'the river bends [cut]'));
-  assert.equal(broken.error_code, 'download_failed');
-  assert.match(broken.progress.detail, /^[\w.-]+$/, 'how it broke, in one word');
-  assert.ok(broken.remote_id, 'the id is kept: the clip is still there');
-  assert.equal(broken.asset_id ?? null, null);
-  assert.equal(store.listAssets({ kind: 'video', limit: 10 }).length, 0, 'half a clip is not a clip');
-  assert.deepEqual(partFiles(), [], 'and no half-written file is left behind');
-  assert.equal(store.monthSpend(0), 0.17, 'it was completed and charged: counted');
-  assert.ok(q.retry(broken.id).job);
-  const fin = await done(broken);
-  assert.equal(fin.remote_id, broken.remote_id);
-  const asset = store.getAsset(fin.asset_id);
-  assert.equal(fs.readFileSync(asset.file).subarray(4, 8).toString('latin1'), 'ftyp');
-  assert.equal(fs.statSync(asset.file).size, fakeMp4().length, 'the whole clip this time');
-  assert.deepEqual(partFiles(), []);
-  assert.equal(creates(fake).length, 1, 'never created twice');
-  assert.equal(store.monthSpend(0), 0.17, 'and paid for once');
-  await q.stop(); await fake.close();
+test('an MP4 that does not arrive whole: nothing half-saved is kept, the tile says so, and 「再查一次」 fetches it again without creating another', async () => {
+  // The connection breaks part-way; or the answer is complete as an answer and carries half the file, or none.
+  for (const [marker, how] of [['[cut]', /^[\w.-]+$/], ['[short]', /^文件不完整$/], ['[empty]', /^文件不完整$/]]) {
+    const { fake, store, cfg, q, enqueue, failed, done } = await setup();
+    const partFiles = () => fs.readdirSync(cfg.mediaDir, { recursive: true }).filter((f) => String(f).endsWith('.part'));
+    const broken = await failed(enqueue(CHILI, `the river bends ${marker}`));
+    assert.equal(broken.error_code, 'download_failed', marker);
+    assert.match(broken.progress.detail, how, `${marker}: how it fell short, in a word`);
+    assert.ok(broken.remote_id, `${marker}: the id is kept, the clip is still there`);
+    assert.equal(broken.asset_id ?? null, null, marker);
+    assert.equal(store.listAssets({ kind: 'video', limit: 10 }).length, 0, `${marker}: half a clip is not a clip`);
+    assert.deepEqual(partFiles(), [], `${marker}: no half-written file is left behind`);
+    assert.equal(store.monthSpend(0), 0.17, `${marker}: it was completed and charged, so it is counted`);
+    assert.ok(q.retry(broken.id).job);
+    const fin = await done(broken);
+    assert.equal(fin.remote_id, broken.remote_id, marker);
+    const asset = store.getAsset(fin.asset_id);
+    assert.equal(fs.readFileSync(asset.file).subarray(4, 8).toString('latin1'), 'ftyp', marker);
+    assert.equal(fs.statSync(asset.file).size, fakeMp4().length, `${marker}: the whole clip this time`);
+    assert.deepEqual(partFiles(), [], marker);
+    assert.equal(creates(fake).length, 1, `${marker}: never created twice`);
+    assert.equal(store.monthSpend(0), 0.17, `${marker}: and paid for once`);
+    await q.stop(); await fake.close();
+  }
 });
 
 test('an MP4 that runs out of time part-way: the same, and how it ended is a word, not a number', async () => {
@@ -530,6 +533,75 @@ test('an MP4 that runs out of time part-way: the same, and how it ended is a wor
   assert.ok(broken.remote_id);
   assert.deepEqual(fs.readdirSync(cfg.mediaDir, { recursive: true }).filter((f) => String(f).endsWith('.part')), []);
   assert.equal(store.listAssets({ kind: 'video', limit: 10 }).length, 0);
+  await q.stop(); await fake.close();
+});
+
+test('their words are shown, but not a secret said back in them: the key, a bearer token, an inline file, the query of a link', async () => {
+  const echo = `unhandled: headers={"authorization":"Bearer ${GOOD_OU_KEY}"} key=${GOOD_OU_KEY} body={"image":"data:image/jpeg;base64,${'QUJD'.repeat(8)}"} at https://cdn.example.com/dl/video_1.mp4?sig=abcdef0123&exp=99`;
+  const clean = (d, what) => {
+    assert.equal(typeof d, 'string', what);
+    for (const secret of [GOOD_OU_KEY, 'QUJDQUJD', 'sig=', 'abcdef0123']) assert.equal(d.includes(secret), false, `${what}: ${secret}`);
+  };
+  const create = (ou) => ou.submit({ id: CHILI, resolutions: ['768p'] }, { prompt: 'the tide comes in', duration: '5s', resolution: '768p', image_url: FRAME }).then(() => assert.fail('accepted'), (e) => e);
+  // A create their side failed (kept beside "may have been taken"), and one it turned down as malformed.
+  const unsure = await create(answering(() => reply(500, { error: { code: 'internal_error', message: echo } })));
+  assert.equal(unsure.code, 'submit_unknown');
+  clean(unsure.detail, 'a 500 at create');
+  assert.match(unsure.detail, /^internal_error: unhandled: headers=\{"authorization":"Bearer \[key\]"\} key=\[key\] body=\{"image":"\[data\]"\} at https:\/\/cdn\.example\.com\/dl\/video_1\.mp4\?…$/);
+  const malformed = await create(answering(() => reply(400, { error: { code: 'invalid_request', message: echo } })));
+  assert.equal(malformed.code, 'bad_request');
+  clean(malformed.detail, 'a 400 at create');
+  // A clip that ended as failed, with the same in its error.
+  const ended = await answering(() => reply(200, { id: 'video_x', status: 'failed', error: { code: 'generation_failed', message: echo } })).poll({ queue_id: 'video_x', model: CHILI }).catch((e) => e);
+  assert.equal(ended.code, 'generation_failed');
+  clean(ended.detail, 'a failed clip');
+  // A key of a shape the pattern would not take whole is still taken out: it is the one in use.
+  const odd = 'ou-odd.key/with+signs=';
+  const withOdd = createOpenUncensored({ baseUrl: 'http://127.0.0.1:9', getKey: () => odd, fetch: async () => reply(500, { error: { code: 'internal_error', message: `no such key ${odd} here` } }) });
+  const e = await create(withOdd);
+  assert.equal(e.detail, 'internal_error: no such key [key] here');
+  // Not only the key in use: another one of theirs, or a token of another shape for a service behind them.
+  const others = await create(answering(() => reply(500, { error: { code: 'internal_error', message: `upstream said: Authorization: Bearer vk-upstream-SECRET-9f2 was rejected; caller key ${OTHER_OU_KEY}` } })));
+  assert.equal(others.detail, 'internal_error: upstream said: Authorization: Bearer [key] was rejected; caller key [key]');
+  // Ordinary words are left as they are.
+  const plain = await create(answering(() => reply(500, { error: { code: 'internal_error', message: 'A router bug. Check the router logs at https://status.example.com/incidents.' } })));
+  assert.equal(plain.detail, 'internal_error: A router bug. Check the router logs at https://status.example.com/incidents.');
+});
+
+test('an answer that breaks off after its first line is a failed request, not "not JSON"; and a state that is a sentence is not repeated', async () => {
+  const breaks = (err, type = 'application/json') => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"id":"vid')); }, pull(c) { c.error(err()); } }), { status: 200, headers: { 'Content-Type': type } });
+  const socket = () => new TypeError('terminated', { cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }) });
+  const timedOut = () => new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+  const create = (ou) => ou.submit({ id: CHILI, resolutions: ['768p'] }, { prompt: 'the tide comes in', duration: '5s', resolution: '768p', image_url: FRAME });
+  await assert.rejects(create(answering(() => breaks(socket))), (e) => e.code === 'submit_unknown' && e.detail === '答复没有收全（HTTP 200）：连接中断（UND_ERR_SOCKET）');
+  await assert.rejects(create(answering(() => breaks(timedOut))), (e) => e.code === 'submit_unknown' && e.detail === '答复没有收全（HTTP 200）：120 秒没有答复');
+  await assert.rejects(answering(() => breaks(socket)).poll({ queue_id: 'video_x', model: CHILI }), (e) => e.code === 'network' && e.detail === '查询时连接中断（UND_ERR_SOCKET）');
+  await assert.rejects(answering(() => breaks(timedOut)).poll({ queue_id: 'video_x', model: CHILI }), (e) => e.code === 'network' && e.detail === '查询时60 秒没有答复');
+  // The MP4 under a type that has to be looked into, and its first bytes never come.
+  const mp4Breaks = (err) => answering((url) => (url.endsWith('/content')
+    ? new Response(new ReadableStream({ start(c) { c.enqueue(new Uint8Array(4)); }, pull(c) { c.error(err()); } }), { status: 200, headers: { 'Content-Type': 'application/octet-stream' } })
+    : reply(200, { id: 'video_x', status: 'completed', progress: 100 }))).poll({ queue_id: 'video_x', model: CHILI });
+  await assert.rejects(mp4Breaks(socket), (e) => e.code === 'network' && e.detail === '下载时连接中断（UND_ERR_SOCKET）');
+  await assert.rejects(mp4Breaks(timedOut), (e) => e.code === 'network' && e.detail === '下载时300 秒没有答复');
+  // A catalog that is not JSON is their fault, said in the app's own terms; the key test just has no balance to show.
+  const page = () => new Response('<html>ok</html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+  await assert.rejects(answering(page).listModels(), (e) => e instanceof ProviderError && e.code === 'upstream');
+  assert.deepEqual(await answering(page).testKey(GOOD_OU_KEY), { ok: true });
+  // A state the reference does not name: its first word, never a sentence that could carry content.
+  const state = async (status) => (await answering(() => reply(200, { id: 'video_x', status })).poll({ queue_id: 'video_x', model: CHILI })).note;
+  assert.equal(await state('rendering'), '状态不在文档里：rendering');
+  assert.equal(await state('blocked: prompt "the tide comes in" is not allowed'), '状态不在文档里：blocked…');
+  assert.equal(await state('"quoted"'), '状态不在文档里：…');
+  assert.equal(await state(''), '状态不在文档里：没有 status 字段');
+  assert.equal(await state(42), '状态不在文档里：没有 status 字段');
+});
+
+test('something that is not one of the provider\'s own errors while collecting ends as "network", never as a number', async () => {
+  const throws = (p) => ({ ...p, poll: async () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); } });
+  const { fake, q, enqueue, failed } = await setup({ wrap: throws });
+  const j = await failed(enqueue(CHILI, 'the river bends'));
+  assert.equal(j.error_code, 'network');
+  assert.ok(j.remote_id, 'the id is kept');
   await q.stop(); await fake.close();
 });
 

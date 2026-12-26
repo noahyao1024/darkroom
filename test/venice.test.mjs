@@ -8,7 +8,7 @@ import { loadConfig } from '../server/config.mjs';
 import { createProvider } from '../server/video/provider.mjs';
 import { submitBody, normalizeModel, isSelectable } from '../server/video/venice.mjs';
 import { videoHandler, pollLimitMs } from '../server/video/job.mjs';
-import { mp4Size } from '../server/media.mjs';
+import { isMp4, mp4Size, mp4Whole } from '../server/media.mjs';
 import { startFakeVenice, GOOD_KEY, CATALOG, fakeMp4 } from './fakes/venice.mjs';
 import { solidPng } from './fakes/png.mjs';
 import { tmpDir, waitFor } from './helpers.mjs';
@@ -194,25 +194,48 @@ test('timeout keeps the queue_id; "再查一次" polls again without resubmittin
   await q.stop(); await fake.close();
 });
 
-test('an MP4 that breaks off part-way: no half-written file, the queue_id kept, and "再查一次" fetches it again: it is only deleted there once it is saved here', async () => {
-  const { fake, store, cfg, q, enqueue } = await setup();
-  const partFiles = () => fs.readdirSync(cfg.mediaDir, { recursive: true }).filter((f) => String(f).endsWith('.part'));
-  const a = enqueue('minimax-h3-max-turbo-image-to-video', 'the river bends [cut]');
-  await waitFor(() => store.getJob(a.id).status === 'failed', { timeout: 5000 });
-  const broken = store.getJob(a.id);
-  assert.equal(broken.error_code, 'download_failed');
-  assert.ok(broken.remote_id, 'queue_id kept');
-  assert.equal(store.listAssets({ kind: 'video', limit: 10 }).length, 0, 'half a clip is not a clip');
-  assert.deepEqual(partFiles(), [], 'nothing half-written is left');
-  assert.equal(fake.state.deleted.has(broken.remote_id), false, 'not deleted there: it never arrived here');
-  assert.ok(q.retry(a.id).job);
-  await waitFor(() => store.getJob(a.id).status === 'done', { timeout: 5000 });
-  const asset = store.getAsset(store.getJob(a.id).asset_id);
-  assert.equal(fs.statSync(asset.file).size, fakeMp4().length, 'the whole clip this time');
-  assert.deepEqual(partFiles(), []);
-  assert.equal(fake.state.deleted.has(broken.remote_id), true, 'and now it is deleted there');
-  assert.equal(fake.state.requests.filter((r) => r.path === '/video/queue').length, 1, 'never resubmitted');
-  await q.stop(); await fake.close();
+test('an MP4 that does not arrive whole: no half-written file, the queue_id kept, and "再查一次" fetches it again: it is only deleted there once it is whole here', async () => {
+  // The connection breaks part-way; or the answer is complete as an answer and carries half the file.
+  for (const marker of ['[cut]', '[short]']) {
+    const { fake, store, cfg, q, enqueue } = await setup();
+    const partFiles = () => fs.readdirSync(cfg.mediaDir, { recursive: true }).filter((f) => String(f).endsWith('.part'));
+    const a = enqueue('minimax-h3-max-turbo-image-to-video', `the river bends ${marker}`);
+    await waitFor(() => store.getJob(a.id).status === 'failed', { timeout: 5000 });
+    const broken = store.getJob(a.id);
+    assert.equal(broken.error_code, 'download_failed', marker);
+    assert.ok(broken.remote_id, `${marker}: queue_id kept`);
+    assert.equal(store.listAssets({ kind: 'video', limit: 10 }).length, 0, `${marker}: half a clip is not a clip`);
+    assert.deepEqual(partFiles(), [], `${marker}: nothing half-written is left`);
+    assert.equal(fake.state.deleted.has(broken.remote_id), false, `${marker}: not deleted there, it never arrived whole here`);
+    assert.ok(q.retry(a.id).job);
+    await waitFor(() => store.getJob(a.id).status === 'done', { timeout: 5000 });
+    const asset = store.getAsset(store.getJob(a.id).asset_id);
+    assert.equal(fs.statSync(asset.file).size, fakeMp4().length, `${marker}: the whole clip this time`);
+    assert.deepEqual(partFiles(), [], marker);
+    assert.equal(fake.state.deleted.has(broken.remote_id), true, `${marker}: and now it is deleted there`);
+    assert.equal(fake.state.requests.filter((r) => r.path === '/video/queue').length, 1, `${marker}: never resubmitted`);
+    await q.stop(); await fake.close();
+  }
+});
+
+test('mp4Whole: a whole clip; one cut short anywhere is not; bytes after its end are not held against it', () => {
+  const whole = fakeMp4();
+  assert.equal(isMp4(whole), true);
+  assert.equal(mp4Whole(whole), true);
+  for (const n of [0, 7, 8, 27, 28, 44, 100, whole.length >> 1, whole.length - 9, whole.length - 1]) assert.equal(mp4Whole(whole.subarray(0, n)), false, `cut at ${n}`);
+  assert.equal(mp4Whole(Buffer.concat([whole, Buffer.from('not a box at all')])), true);
+  assert.equal(mp4Whole(Buffer.concat([whole, Buffer.alloc(3)])), true);
+  // The other layout: the index first, then media that runs to the end of the file (size 0).
+  const box = (type, body) => { const b = Buffer.alloc(8 + body.length); b.writeUInt32BE(b.length, 0); b.write(type, 4, 'latin1'); body.copy(b, 8); return b; };
+  const open = (type, body) => { const b = box(type, body); b.writeUInt32BE(0, 0); return b; };
+  const fast = Buffer.concat([box('ftyp', Buffer.from('isom0000isom')), box('moov', Buffer.alloc(40)), open('mdat', Buffer.alloc(64))]);
+  assert.equal(mp4Whole(fast), true);
+  const sized = Buffer.concat([box('ftyp', Buffer.from('isom0000isom')), box('moov', Buffer.alloc(40)), box('mdat', Buffer.alloc(64))]);
+  assert.equal(mp4Whole(sized), true);
+  assert.equal(mp4Whole(sized.subarray(0, sized.length - 10)), false, 'the media says it is longer than the file');
+  assert.equal(mp4Whole(Buffer.concat([box('ftyp', Buffer.from('isom0000isom')), box('mdat', Buffer.alloc(64))])), false, 'no index at all');
+  assert.equal(mp4Whole(Buffer.concat([box('ftyp', Buffer.from('isom0000isom')), box('moof', Buffer.alloc(16)), box('mdat', Buffer.alloc(64))])), true, 'a fragmented one has its index in pieces');
+  assert.equal(isMp4(Buffer.from('RIFF0000WEBPVP8 ')), false, 'another kind of file is not judged as an MP4');
 });
 
 test('404 on retrieve: expired, not retryable', async () => {
