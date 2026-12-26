@@ -369,13 +369,14 @@ test('a clip that fails by the content policy stays refused: not charged, not re
 
 test('timeout keeps the id; "再查一次" asks again without creating another', async () => {
   // The limit is max(the minimum wait, 4 × the model's typical wait): both shrunk here.
-  const { fake, store, q, enqueue, failed, done } = await setup({ cfgOpts: { DARKROOM_VIDEO_MIN_WAIT_MS: '80' }, fakeOpts: { typicalWait: [0.005, 0.01] } });
+  const { fake, store, cfg, q, enqueue, failed, done } = await setup({ cfgOpts: { DARKROOM_VIDEO_MIN_WAIT_MS: '80' }, fakeOpts: { typicalWait: [0.005, 0.01] } });
   const a = enqueue(CHILI, 'waiting [slow]');
   const late = await failed(a);
   assert.equal(late.error_code, 'timeout');
   assert.ok(late.remote_id, 'id kept');
   assert.equal(store.monthSpend(0), 0.17, 'it may still complete and be charged: counted until known');
   fake.state.videos.get(late.remote_id).body.prompt = 'ready now';
+  cfg.videoMinWaitMs = 600_000; // the short wait was for running out; this time it is to complete, however busy the machine
   assert.ok(q.retry(a.id).job);
   const finished = await done(a);
   assert.equal(finished.remote_id, late.remote_id);
@@ -479,10 +480,11 @@ test('the service stops answering while a clip is being made: asked again each r
 });
 
 test('a hiccup while asking is asked again, and the reason is only about the last round: once the answers are ordinary again, it is not what the tile says', async () => {
-  const { fake, store, q, enqueue, failed, done } = await setup({ cfgOpts: { DARKROOM_VIDEO_MIN_WAIT_MS: '200' }, fakeOpts: { typicalWait: [0.005, 0.01] } });
+  const { fake, store, cfg, q, enqueue, failed, done } = await setup({ fakeOpts: { typicalWait: [0.005, 0.01] } });
   const fin = await done(enqueue(CHILI, 'the tide goes out [poll-500x2]'));
   assert.equal(fake.state.videos.get(fin.remote_id).hiccups >= 2, true, 'two answers were errors');
   assert.ok(store.getAsset(fin.asset_id), 'and the clip was collected all the same');
+  cfg.videoMinWaitMs = 200; // from here on the wait is meant to run out
   const late = await failed(enqueue(CHILI, 'the tide goes out [poll-500x2] [slow]'));
   assert.equal(late.error_code, 'timeout');
   assert.equal(fake.state.videos.get(late.remote_id).hiccups >= 2, true);
@@ -541,13 +543,14 @@ test('a bare 422 is a malformed request, not a refusal of the content: it says w
 });
 
 test('the MP4 is taken for what it is, not for its label: octet-stream or no type is saved; a page or other bytes are not', async () => {
-  const { fake, store, q, enqueue, done, failed } = await setup({ cfgOpts: { DARKROOM_VIDEO_MIN_WAIT_MS: '150' }, fakeOpts: { typicalWait: [0.005, 0.01] } });
+  const { fake, store, cfg, q, enqueue, done, failed } = await setup({ fakeOpts: { typicalWait: [0.005, 0.01] } });
   for (const marker of ['[octet]', '[no-type]']) {
     const fin = await done(enqueue(CHILI, `snow falls ${marker}`));
     const asset = store.getAsset(fin.asset_id);
     assert.equal(asset.width, 464, marker);
     assert.equal(fs.readFileSync(asset.file).subarray(4, 8).toString('latin1'), 'ftyp', `${marker}: the whole file, from its first byte`);
   }
+  cfg.videoMinWaitMs = 150; // from here on the wait is meant to run out
   for (const [marker, type] of [['[html]', 'text/html'], ['[not-mp4]', 'application/octet-stream']]) {
     const j = await failed(enqueue(CHILI, `snow falls ${marker}`));
     assert.equal(j.error_code, 'timeout', `${marker}: asked again each round, never saved`);
