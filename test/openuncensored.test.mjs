@@ -425,7 +425,8 @@ test('a create that may have been taken is never sent again by itself: no answer
   const { fake, store, q, enqueue, failed } = await setup();
   // What came instead of a clear answer is kept beside it: the shape of it, never what was in it.
   const said = {
-    '[drop]': /^没有等到答复：连接中断（(UND_ERR_SOCKET|ECONNRESET)）$/,
+    // The code for a connection the other side dropped is the runtime's own and differs between Node versions.
+    '[drop]': /^没有等到答复：连接中断(（[\w.-]+）)?$/,
     '[504]': /^HTTP 504$/,
     '[500]': /^internal_error: A router bug\. Check the router logs\.$/,
     '[no-id]': /^答复里没有视频编号（HTTP 200，字段：object, status, progress）$/,
