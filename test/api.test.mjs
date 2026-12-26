@@ -209,7 +209,7 @@ test('restart: a running image and a queued reply both finish after the server r
   await t.s.close(); // graceful stop: mflux is terminated, the jobs stay in the database
   process.env.FAKE_MFLUX_STEP_MS = '10';
   const s2 = await startServer({
-    DARKROOM_PORT: '0', DARKROOM_HOME: home, DARKROOM_MEDIA: media, OLLAMA_URL: t.fo.url, VENICE_URL: t.fv.url,
+    DARKROOM_PORT: '0', DARKROOM_HOME: home, DARKROOM_MEDIA: media, OLLAMA_URL: t.fo.url, VENICE_URL: t.fv.url, OPENUNCENSORED_URL: t.fou.url,
     MFLUX_BIN: t.app.cfg.mfluxBin, DARKROOM_UNLOAD_WAIT_MS: '1000',
   });
   try {
@@ -221,6 +221,6 @@ test('restart: a running image and a queued reply both finish after the server r
     const order = recent.filter((j) => [img.id, sent.job.id].includes(j.id)).sort((a, b) => a.started_at - b.started_at).map((j) => j.kind);
     assert.deepEqual(order, ['chat', 'image'], 'after a restart the waiting reply goes before the interrupted image');
   } finally {
-    await s2.close(); await t.fo.close(); await t.fv.close();
+    await s2.close(); await t.fo.close(); await t.fv.close(); await t.fou.close();
   }
 });

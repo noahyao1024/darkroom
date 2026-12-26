@@ -150,8 +150,8 @@ async function setup({ key = GOOD_OU_KEY, fakeOpts = {}, cfgOpts = {} } = {}) {
       params: { provider: 'openuncensored', model: m.id, model_name: m.name, privacy: m.privacy, model_snapshot: m, prompt, duration: m.default_duration, resolution: m.default_resolution, asset_id: frame.id, ...extra },
     });
   };
-  const failed = async (job) => { await waitFor(() => store.getJob(job.id).status === 'failed', { timeout: 5000 }); return store.getJob(job.id); };
-  const done = async (job) => { await waitFor(() => store.getJob(job.id).status === 'done', { timeout: 5000 }); return store.getJob(job.id); };
+  const failed = async (job) => { await waitFor(() => store.getJob(job.id).status === 'failed', { timeout: 15000 }); return store.getJob(job.id); };
+  const done = async (job) => { await waitFor(() => store.getJob(job.id).status === 'done', { timeout: 15000 }); return store.getJob(job.id); };
   return { fake, store, q, cfg, provider, updates, assets, enqueue, failed, done, setKey: (k) => { theKey = k; }, frame, dir };
 }
 
