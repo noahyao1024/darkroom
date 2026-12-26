@@ -179,13 +179,14 @@ test('429 at submit backs off three times', async () => {
 });
 
 test('timeout keeps the queue_id; "再查一次" polls again without resubmitting', async () => {
-  const { fake, store, q, enqueue } = await setup({ cfgOpts: { DARKROOM_VIDEO_MIN_WAIT_MS: '80' }, fakeOpts: { average: 10 } });
+  const { fake, store, cfg, q, enqueue } = await setup({ cfgOpts: { DARKROOM_VIDEO_MIN_WAIT_MS: '80' }, fakeOpts: { average: 10 } });
   const a = enqueue('minimax-h3-max-turbo-image-to-video', 'waiting [slow]');
   await waitFor(() => store.getJob(a.id).status === 'failed', { timeout: 5000 });
   const failed = store.getJob(a.id);
   assert.equal(failed.error_code, 'timeout');
   assert.ok(failed.remote_id, 'queue_id kept');
   fake.state.jobs.get(failed.remote_id).body.prompt = 'ready now';
+  cfg.videoMinWaitMs = 600_000; // the short wait was for running out; this time it is to complete, however busy the machine
   assert.ok(q.retry(a.id).job);
   await waitFor(() => store.getJob(a.id).status === 'done', { timeout: 5000 });
   assert.equal(store.getJob(a.id).remote_id, failed.remote_id);
