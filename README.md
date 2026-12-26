@@ -180,8 +180,10 @@ To roll back to a single Mac: `scripts/uninstall.sh` on the server, `scripts/uni
 The test suite runs offline against in-process fake Ollama, `mflux`, OpenAI `/v1` (including a gateway that streams pictures), Venice and OpenUncensored servers without touching real user data. Public-mode tests send real HTTP requests shaped like a reverse proxy's; Cloudflare Access tests sign tokens with RSA keys made on the spot and serve them from a fake JWKS endpoint:
 
 ```sh
-node --test
+npm test
 ```
+
+That is `node --test --test-force-exit`: each test file ends once its tests have, so a failing test is reported instead of leaving the run waiting on whatever that test had started.
 
 You can also run the standalone fake Venice server for UI development without an API key (`vk-test-GOOD-key-k3Qa` is accepted; prompt tags like `[422]`, `[402]`, `[slow]` simulate edge cases):
 

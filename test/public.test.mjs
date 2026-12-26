@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { boot } from './server-helpers.mjs';
 import { solidPng } from './fakes/png.mjs';
 import { GOOD_KEY } from './fakes/venice.mjs';
@@ -325,7 +326,8 @@ test('reset-password clears the remote flag too', async () => {
   const t = await boot({ env, password: PW });
   try {
     const { execFileSync } = await import('node:child_process');
-    const script = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'scripts', 'reset-password.mjs');
+    // fileURLToPath, not URL.pathname: a checkout in a folder with a space in its name is `%20` there.
+    const script = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'reset-password.mjs');
     execFileSync(process.execPath, [script], { env: { ...process.env, DARKROOM_HOME: t.app.cfg.dataDir, ...env } });
     assert.equal(t.app.auth.passwordSet(), false);
     assert.equal(t.app.store.getSetting('password_remote_ok', false), false);

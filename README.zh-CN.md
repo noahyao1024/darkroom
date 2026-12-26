@@ -156,8 +156,10 @@ DARKROOM_OWNER_EMAILS=owner@example.com
 全部自动化测试均基于内置假服务（`test/fakes/`）离线运行，不联网、不加载真模型、不触碰真实数据目录：
 
 ```sh
-node --test
+npm test
 ```
+
+也就是 `node --test --test-force-exit`：每个测试文件在它的测试跑完后就结束，所以有测试失败时会直接报出来，而不是因为那条测试起的服务没关而一直等着。
 
 ## 许可证
 
