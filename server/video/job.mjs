@@ -79,7 +79,16 @@ export function videoHandler({ store, provider: only, providerOf, activeId, cfg,
     const file = mediaFile(cfg.mediaDir, assetId, 'mp4');
     const part = `${file}.part`;
     ctx.progress({ phase: 'saving' });
-    await pipeline(Readable.fromWeb(body), fs.createWriteStream(part, { mode: 0o600 }));
+    try {
+      await pipeline(Readable.fromWeb(body), fs.createWriteStream(part, { mode: 0o600 }));
+    } catch (e) {
+      // It broke off part-way (the connection, or this disk). Nothing half-written is kept, and the clip
+      // is still where it was made: 「再查一次」 fetches it again and costs nothing more.
+      await fsp.rm(part, { force: true }).catch(() => {});
+      // One word on how: the system's code (ECONNRESET, ENOSPC…) or the error's name. Not a legacy numeric code.
+      const how = [e?.cause?.code, e?.code, e?.name].find((x) => typeof x === 'string' && x)?.replace(/[^\w.-]/g, '').slice(0, 40);
+      throw new JobError('download_failed', { progress: { ...ctx.job.progress, phase: 'failed', detail: how || null } });
+    }
     await fsp.rename(part, file);
     const buf = await fsp.readFile(file);
     const frame = p.asset_id ? store.getAsset(p.asset_id) : null;
@@ -120,9 +129,11 @@ export function videoHandler({ store, provider: only, providerOf, activeId, cfg,
       }
       const { model } = ctx.job.params;
       const queue_id = ctx.job.remote_id;
-      if (!ctx.job.progress.poll_started) ctx.progress({ phase: 'processing', poll_started: now() });
+      // What an earlier failure said is no longer about this attempt.
+      if (!ctx.job.progress.poll_started) ctx.progress({ phase: 'processing', poll_started: now(), detail: null });
 
       let body = null;
+      let note = null; // why it is still waiting, when the answers were not the usual "in progress"
       let charged = null; // what the provider says this clip cost, when it says
       let expires = null; // until when the provider keeps its copy, when it says
       for (;;) {
@@ -131,7 +142,7 @@ export function videoHandler({ store, provider: only, providerOf, activeId, cfg,
         try {
           r = await provider.poll({ queue_id, model });
         } catch (e) {
-          if (['overloaded', 'network', 'upstream'].includes(e.code)) r = null; // try again next round
+          if (['overloaded', 'network', 'upstream'].includes(e.code)) { r = null; note = e.detail || note; } // try again next round
           else if (e.code === 'content_rejected') {
             throw toJobError(e, { refunded: e.refunded ? 1 : 0, progress: { ...ctx.job.progress, phase: 'failed', suggested_prompt: e.suggested_prompt || null, detail: e.detail || null } });
           } else if (e.code === 'generation_failed') {
@@ -153,6 +164,7 @@ export function videoHandler({ store, provider: only, providerOf, activeId, cfg,
           break;
         }
         if (r?.state === 'processing') {
+          note = r.note || null;
           ctx.progress({
             phase: 'processing', execution_ms: r.execution_ms, average_ms: r.average_ms ?? ctx.job.progress.average_ms ?? null, at: now(),
             ...(typeof r.percent === 'number' ? { percent: r.percent } : {}),
@@ -160,7 +172,7 @@ export function videoHandler({ store, provider: only, providerOf, activeId, cfg,
         }
         if (now() - ctx.job.progress.poll_started > pollLimitMs(ctx.job.progress.average_ms, cfg.videoMinWaitMs)) {
           // Keep the queue_id: the money is spent and "再查一次" polls again.
-          throw new JobError('timeout', { progress: { ...ctx.job.progress, phase: 'failed' } });
+          throw new JobError('timeout', { progress: { ...ctx.job.progress, phase: 'failed', detail: note } });
         }
       }
 

@@ -49,7 +49,7 @@ export async function makeVideoThumb(src, dest, timeoutMs = 20000) {
   }
 }
 
-/** First frame for Venice: JPEG quality 90 as a data URL (design §5.3). */
+/** First frame for a video provider: JPEG quality 90 as a data URL (design §5.3, §5.4). */
 export async function jpegDataUrl(src, tmpDir) {
   await fsp.mkdir(tmpDir, { recursive: true, mode: 0o700 });
   const out = path.join(tmpDir, `frame-${process.pid}-${Date.now()}.jpg`);

@@ -166,8 +166,15 @@ function errorFor(res, info, phase) {
   const extra = { status };
   if (code === 'overloaded') extra.retry_after_ms = retryAfterMs(res);
   if (code === 'bad_request' || code === 'model_unavailable') extra.detail = detail;
+  // There was an answer, only not one that settles it: what it was goes next to "may have been taken".
+  if (code === 'submit_unknown') extra.detail = detail || `HTTP ${status}`;
+  // While a clip is being collected these are asked again. If the wait runs out on them, the tile says
+  // what the last answer was instead of only "no result".
+  if (STEP[phase] && (code === 'upstream' || code === 'overloaded')) extra.detail = `${STEP[phase]}时 HTTP ${status}`;
   return new ProviderError(code, extra);
 }
+
+const STEP = { retrieve: '查询', content: '下载' };
 
 // The connection never opened, so the request cannot have arrived.
 const NEVER_SENT = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL', 'UND_ERR_CONNECT_TIMEOUT']);
@@ -184,6 +191,12 @@ function failure(video) {
 }
 
 const isMp4 = (head) => head.length >= 8 && String.fromCharCode(...head.subarray(4, 8)) === 'ftyp';
+
+// For saying what an answer looked like when it was not what the reference describes, without
+// repeating anything that was in it: the names of its fields, or one short word of theirs.
+const fieldNames = (o) => (o && typeof o === 'object' && !Array.isArray(o) ? Object.keys(o).filter((k) => /^[\w.-]{1,32}$/.test(k)).slice(0, 12).join(', ') : '');
+const word = (x) => (typeof x === 'string' && x ? x.slice(0, 40).replace(/[^\w./+-]/g, '?') : null);
+const KNOWN_STATES = new Set(['queued', 'in_progress', 'completed']);
 
 /** The first bytes of a body, and the body again with them put back. */
 async function peek(body, want = 12) {
@@ -226,8 +239,12 @@ export function createOpenUncensored({ baseUrl, getKey, fetch: fetchImpl = globa
     try {
       res = await fetchImpl(baseUrl + path, { method, headers, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeout) });
     } catch (e) {
+      // How it ended without an answer. Only the kind of failure: nothing of the request is in it.
+      const code = word(e?.cause?.code);
+      const how = neverSent(e) ? '没有连上' : e?.name === 'TimeoutError' ? `${Math.round(timeout / 1000)} 秒没有答复` : `连接中断${code ? `（${code}）` : ''}`;
       // A create request that got no answer may still have been taken: say so instead of "not sent".
-      throw new ProviderError(phase === 'submit' && !neverSent(e) ? 'submit_unknown' : 'network');
+      if (phase === 'submit' && !neverSent(e)) throw new ProviderError('submit_unknown', { detail: `没有等到答复：${how}` });
+      throw new ProviderError('network', STEP[phase] ? { detail: `${STEP[phase]}时${how}` } : {});
     }
     if (!res.ok) throw errorFor(res, await readError(res), phase);
     return res;
@@ -264,7 +281,10 @@ export function createOpenUncensored({ baseUrl, getKey, fetch: fetchImpl = globa
       const res = await call('/videos', { method: 'POST', body: submitBody(model, params), auth: true, phase: 'submit', timeout: 120_000 });
       const v = await res.json().catch(() => null);
       // Accepted, but with no id to ask about: it may be running all the same.
-      if (typeof v?.id !== 'string' || !v.id) throw new ProviderError('submit_unknown');
+      if (typeof v?.id !== 'string' || !v.id) {
+        const fields = fieldNames(v);
+        throw new ProviderError('submit_unknown', { detail: `答复里没有视频编号（HTTP ${res.status}${fields ? `，字段：${fields}` : v === null ? '，不是 JSON' : ''}）` });
+      }
       return { queue_id: v.id, download_url: null };
     },
 
@@ -276,6 +296,9 @@ export function createOpenUncensored({ baseUrl, getKey, fetch: fetchImpl = globa
         state: 'processing', execution_ms: null,
         average_ms: cache?.models.find((m) => m.id === model)?.typical_wait_ms ?? null,
         percent: Number.isFinite(v?.progress) ? Math.max(0, Math.min(100, v.progress)) : null,
+        // A state the reference does not name is waited for like any other. If the wait runs out on it,
+        // this is what the tile says, so that it is not just "no result" (design §5.4).
+        note: KNOWN_STATES.has(v?.status) ? null : v === null ? '查询的答复不是 JSON' : `状态不在文档里：${word(v.status) ?? '没有 status 字段'}`,
       };
       if (v?.status !== 'completed') return waiting;
       // Through the API with the key, never `ou.download_url`: that link works for anyone who holds it.
@@ -291,9 +314,10 @@ export function createOpenUncensored({ baseUrl, getKey, fetch: fetchImpl = globa
       const type = (res.headers.get('content-type') || '').toLowerCase();
       let body = res.body;
       if (!type.includes('video/')) {
-        if (!body || /^(text\/|application\/(json|xml|problem\+json))/.test(type)) throw new ProviderError('upstream');
+        const notVideo = () => new ProviderError('upstream', { detail: `成片已完成，但下载到的不是视频（${word(type.split(';')[0].trim()) ?? '没有 Content-Type'}）` });
+        if (!body || /^(text\/|application\/(json|xml|problem\+json))/.test(type)) throw notVideo();
         const { head, stream } = await peek(body);
-        if (!isMp4(head)) { await stream.cancel().catch(() => {}); throw new ProviderError('upstream'); }
+        if (!isMp4(head)) { await stream.cancel().catch(() => {}); throw notVideo(); }
         body = stream;
       }
       const price = v.ou?.price_usd;
