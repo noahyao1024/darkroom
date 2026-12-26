@@ -169,8 +169,8 @@ async function onClick(e) {
 const accessMode = () => data.auth_mode === 'cloudflare-access';
 const needCurrent = () => data.public_mode && data.password_set && !accessMode();
 /** Why the key cannot change yet, and the way to sign in with Google again. Hidden until it applies. */
-const reauthNote = (show) => (accessMode() ? h`<div class="note" data-reauth ${show ? '' : 'hidden'} style="margin-bottom:10px">
-  <p>改 key 前要重新用 Google 验证：只认 10 分钟内的登录，这样只偷到登录 cookie 的人换不掉 key。点下面的按钮会先退出，再重新打开 ${location.origin}，用 Google 登录后回到「设置」改。</p>
+const reauthNote = (show) => (accessMode() ? h`<div class="note" data-reauth ${show ? '' : 'hidden'} style="margin:10px 0">
+  <p style="margin-bottom:8px">改 key 前要重新用 Google 验证：只认 10 分钟内的登录，这样只偷到登录 cookie 的人换不掉 key。点下面的按钮会先退出，再重新打开 ${location.origin}，用 Google 登录后回到「设置」改。</p>
   <a class="btn" href="${ACCESS_LOGOUT}">重新用 Google 验证</a></div>` : '');
 /** A 403 reauth_required shows the note instead of a bare error. */
 function keyError(el, er) {
