@@ -113,7 +113,7 @@ export function createAccessVerifier(cfg, { now = Date.now, fetchImpl = fetch } 
     return { ok: true, identity, iat: claims.iat, exp: claims.exp };
   }
 
-  /** Signed in with Google in the last ten minutes: the bar for changing the Venice key. */
+  /** Signed in with Google in the last ten minutes: the bar for changing a video key. */
   const fresh = (r) => r?.ok && r.identity.kind === 'user' && now() / 1000 - r.iat <= REAUTH_S;
 
   return { verify, fresh, keyCount: () => keys.size };

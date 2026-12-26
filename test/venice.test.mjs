@@ -193,6 +193,27 @@ test('timeout keeps the queue_id; "再查一次" polls again without resubmittin
   await q.stop(); await fake.close();
 });
 
+test('an MP4 that breaks off part-way: no half-written file, the queue_id kept, and "再查一次" fetches it again: it is only deleted there once it is saved here', async () => {
+  const { fake, store, cfg, q, enqueue } = await setup();
+  const partFiles = () => fs.readdirSync(cfg.mediaDir, { recursive: true }).filter((f) => String(f).endsWith('.part'));
+  const a = enqueue('minimax-h3-max-turbo-image-to-video', 'the river bends [cut]');
+  await waitFor(() => store.getJob(a.id).status === 'failed', { timeout: 5000 });
+  const broken = store.getJob(a.id);
+  assert.equal(broken.error_code, 'download_failed');
+  assert.ok(broken.remote_id, 'queue_id kept');
+  assert.equal(store.listAssets({ kind: 'video', limit: 10 }).length, 0, 'half a clip is not a clip');
+  assert.deepEqual(partFiles(), [], 'nothing half-written is left');
+  assert.equal(fake.state.deleted.has(broken.remote_id), false, 'not deleted there: it never arrived here');
+  assert.ok(q.retry(a.id).job);
+  await waitFor(() => store.getJob(a.id).status === 'done', { timeout: 5000 });
+  const asset = store.getAsset(store.getJob(a.id).asset_id);
+  assert.equal(fs.statSync(asset.file).size, fakeMp4().length, 'the whole clip this time');
+  assert.deepEqual(partFiles(), []);
+  assert.equal(fake.state.deleted.has(broken.remote_id), true, 'and now it is deleted there');
+  assert.equal(fake.state.requests.filter((r) => r.path === '/video/queue').length, 1, 'never resubmitted');
+  await q.stop(); await fake.close();
+});
+
 test('404 on retrieve: expired, not retryable', async () => {
   const { fake, store, q, enqueue } = await setup();
   const a = enqueue('minimax-h3-max-turbo-image-to-video', 'gone [expire]');

@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { openDb } from '../server/db.mjs';
 import { Queues } from '../server/queue.mjs';
@@ -11,7 +12,7 @@ import { createProviders, publicInfo, ProviderError } from '../server/video/prov
 import { createOpenUncensored, submitBody, normalizeModel, isSelectable, OPENUNCENSORED } from '../server/video/openuncensored.mjs';
 import { videoHandler } from '../server/video/job.mjs';
 import { startFakeOpenUncensored, GOOD_OU_KEY, OTHER_OU_KEY, OU_CATALOG } from './fakes/openuncensored.mjs';
-import { startFakeVenice, GOOD_KEY } from './fakes/venice.mjs';
+import { startFakeVenice, GOOD_KEY, fakeMp4 } from './fakes/venice.mjs';
 import { solidPng } from './fakes/png.mjs';
 import { tmpDir, waitFor } from './helpers.mjs';
 
@@ -116,14 +117,60 @@ test('a create that never connected is "network"; one that was sent and got no a
   const fake = await startFakeOpenUncensored();
   const ou = createOpenUncensored({ baseUrl: fake.url, getKey: () => GOOD_OU_KEY });
   const model = (await ou.listModels()).models[0];
-  const frame = `data:image/jpeg;base64,${Buffer.from('not really a jpeg').toString('base64')}`;
-  await assert.rejects(ou.submit(model, { prompt: 'waves roll in [drop]', duration: '5s', resolution: '768p', image_url: frame }), { code: 'submit_unknown' });
+  const params = { prompt: 'waves roll in', duration: '5s', resolution: '768p', image_url: FRAME };
+  await assert.rejects(ou.submit(model, { ...params, prompt: 'waves roll in [drop]' }), { code: 'submit_unknown', detail: /^没有等到答复：连接中断/ });
   await fake.close();
-  // Nothing is listening any more: the request cannot have arrived, and trying again is safe.
-  await assert.rejects(ou.submit(model, { prompt: 'waves roll in', duration: '5s', resolution: '768p', image_url: frame }), { code: 'network' });
+  // An address where nothing listens and nothing was ever connected to: the request cannot have arrived,
+  // and trying again is safe. Not the one just closed: a connection still open to it from the calls
+  // above may take the request and lose it, and that is rightly "may have been taken".
+  const unused = net.createServer();
+  await new Promise((r) => unused.listen(0, '127.0.0.1', r));
+  const { port } = unused.address();
+  await new Promise((r) => unused.close(r));
+  const nowhere = createOpenUncensored({ baseUrl: `http://127.0.0.1:${port}`, getKey: () => GOOD_OU_KEY });
+  await assert.rejects(nowhere.submit(model, params), (e) => e.code === 'network' && e.detail === undefined);
 });
 
-async function setup({ key = GOOD_OU_KEY, fakeOpts = {}, cfgOpts = {} } = {}) {
+test('how a request ended without an answer: only a connection that never opened is "not sent"; the rest says whether it timed out or broke', async () => {
+  const failing = (make) => createOpenUncensored({ baseUrl: 'http://127.0.0.1:9', getKey: () => GOOD_OU_KEY, fetch: async () => { throw make(); } });
+  const fetchFailed = (code) => () => new TypeError('fetch failed', { cause: Object.assign(new Error('the socket, in their words'), code ? { code } : {}) });
+  const timedOut = () => new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+  const create = (make) => failing(make).submit({ id: CHILI, resolutions: ['768p'] }, { prompt: 'the tide comes in', duration: '5s', resolution: '768p', image_url: FRAME });
+  for (const code of ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL', 'UND_ERR_CONNECT_TIMEOUT', 'CERT_HAS_EXPIRED', 'ERR_TLS_CERT_ALTNAME_INVALID', 'DEPTH_ZERO_SELF_SIGNED_CERT']) {
+    await assert.rejects(create(fetchFailed(code)), (e) => e.code === 'network' && e.detail === undefined, code);
+  }
+  for (const [make, detail] of [
+    [fetchFailed('ECONNRESET'), '没有等到答复：连接中断（ECONNRESET）'],
+    [fetchFailed('UND_ERR_SOCKET'), '没有等到答复：连接中断（UND_ERR_SOCKET）'],
+    [fetchFailed('EPIPE'), '没有等到答复：连接中断（EPIPE）'],
+    [fetchFailed(null), '没有等到答复：连接中断'],
+    [() => new TypeError('fetch failed'), '没有等到答复：连接中断'],
+    [timedOut, '没有等到答复：120 秒没有答复'],
+  ]) {
+    await assert.rejects(create(make), (e) => e.code === 'submit_unknown' && e.detail === detail, detail);
+  }
+  // Asking about a clip, or fetching it, is tried again whatever the reason; the reason is kept for the tile.
+  const ask = (make) => failing(make).poll({ queue_id: 'video_x', model: CHILI });
+  await assert.rejects(ask(fetchFailed('ECONNREFUSED')), (e) => e.code === 'network' && e.detail === '查询时没有连上');
+  await assert.rejects(ask(fetchFailed('ECONNRESET')), (e) => e.code === 'network' && e.detail === '查询时连接中断（ECONNRESET）');
+  await assert.rejects(ask(timedOut), (e) => e.code === 'network' && e.detail === '查询时60 秒没有答复');
+  const fetching = (make) => createOpenUncensored({
+    baseUrl: 'http://127.0.0.1:9', getKey: () => GOOD_OU_KEY,
+    fetch: async (url) => { if (String(url).endsWith('/content')) throw make(); return reply(200, { id: 'video_x', status: 'completed', progress: 100 }); },
+  }).poll({ queue_id: 'video_x', model: CHILI });
+  await assert.rejects(fetching(timedOut), (e) => e.code === 'network' && e.detail === '下载时300 秒没有答复');
+  await assert.rejects(fetching(fetchFailed('ECONNRESET')), (e) => e.code === 'network' && e.detail === '下载时连接中断（ECONNRESET）');
+  // An answer that is an error of theirs, at either step.
+  await assert.rejects(answering(() => reply(500, { error: { code: 'internal_error', message: 'A router bug.' } })).poll({ queue_id: 'video_x', model: CHILI }), (e) => e.code === 'upstream' && e.detail === '查询时 HTTP 500');
+  await assert.rejects(answering(() => reply(429, { error: { code: 'rate_limit_exceeded', message: 'Slow down.' } })).poll({ queue_id: 'video_x', model: CHILI }), (e) => e.code === 'overloaded' && e.detail === '查询时 HTTP 429');
+  const brokenFetch = answering((url) => (url.endsWith('/content') ? new Response('<html>502</html>', { status: 502, headers: { 'Content-Type': 'text/html' } }) : reply(200, { id: 'video_x', status: 'completed', progress: 100 })));
+  await assert.rejects(brokenFetch.poll({ queue_id: 'video_x', model: CHILI }), (e) => e.code === 'upstream' && e.detail === '下载时 HTTP 502');
+  // Nothing is added where there is no tile to show it on: the catalog and the key test.
+  await assert.rejects(failing(fetchFailed('ECONNRESET')).listModels(), (e) => e.code === 'network' && e.detail === undefined);
+  assert.deepEqual(await failing(timedOut).testKey(GOOD_OU_KEY), { ok: false, code: 'network' });
+});
+
+async function setup({ key = GOOD_OU_KEY, fakeOpts = {}, cfgOpts = {}, wrap = (p) => p } = {}) {
   const fake = await startFakeOpenUncensored({ processingPolls: 2, ...fakeOpts });
   const dir = tmpDir();
   const cfg = loadConfig({
@@ -132,7 +179,7 @@ async function setup({ key = GOOD_OU_KEY, fakeOpts = {}, cfgOpts = {} } = {}) {
   });
   const store = openDb(path.join(dir, 'd.db'));
   let theKey = key;
-  const provider = createOpenUncensored({ baseUrl: cfg.openUncensoredUrl, getKey: () => theKey });
+  const provider = wrap(createOpenUncensored({ baseUrl: cfg.openUncensoredUrl, getKey: () => theKey }));
   const updates = [];
   const assets = [];
   const handlers = { video: videoHandler({ store, provider, cfg, onAsset: (a) => assets.push(a) }) };
@@ -375,16 +422,112 @@ test('404 on a clip is not the end of it: another key cannot see it, the key tha
 
 test('a create that may have been taken is never sent again by itself: no answer, a gateway\'s page, their own 500, a 200 without an id', async () => {
   const { fake, store, q, enqueue, failed } = await setup();
+  // What came instead of a clear answer is kept beside it: the shape of it, never what was in it.
+  const said = {
+    '[drop]': /^没有等到答复：连接中断（(UND_ERR_SOCKET|ECONNRESET)）$/,
+    '[504]': /^HTTP 504$/,
+    '[500]': /^internal_error: A router bug\. Check the router logs\.$/,
+    '[no-id]': /^答复里没有视频编号（HTTP 200，字段：object, status, progress）$/,
+  };
   for (const marker of ['[drop]', '[504]', '[500]', '[no-id]']) {
     const before = creates(fake).length;
     const j = await failed(enqueue(CHILI, `the lamp sways ${marker}`));
     assert.equal(j.error_code, 'submit_unknown', marker);
     assert.equal(j.remote_id, null, marker);
+    assert.match(j.progress.detail, said[marker], marker);
     await new Promise((r) => setTimeout(r, 60));
     assert.equal(creates(fake).length, before + 1, `${marker}: sent once`);
   }
   assert.equal(store.monthSpend(0), 0, 'nothing is known to have been spent');
   assert.equal(fake.state.videos.size, 3, 'for three of them the clip exists over there: a second create would be a second clip');
+  await q.stop(); await fake.close();
+});
+
+test('a state the reference does not name is waited for; when the wait runs out, the tile says which, and an ordinary wait says nothing', async () => {
+  const { fake, store, q, enqueue, failed } = await setup({ cfgOpts: { DARKROOM_VIDEO_MIN_WAIT_MS: '150' }, fakeOpts: { typicalWait: [0.005, 0.01] } });
+  const odd = await failed(enqueue(CHILI, 'the kettle steams [odd-state]'));
+  assert.equal(odd.error_code, 'timeout');
+  assert.ok(odd.remote_id, 'the id is kept: it may yet complete');
+  assert.equal(odd.progress.detail, '状态不在文档里：rendering');
+  const slow = await failed(enqueue(CHILI, 'the kettle steams [slow]'));
+  assert.equal(slow.error_code, 'timeout');
+  assert.equal(slow.progress.detail, null, 'still "in progress" is what a slow clip looks like: nothing to add');
+  // 「再查一次」 starts from a clean slate: what the last attempt said is not carried into the next one.
+  assert.ok(q.retry(odd.id).job);
+  await waitFor(() => store.getJob(odd.id).status === 'running' && store.getJob(odd.id).progress.poll_started);
+  assert.equal(store.getJob(odd.id).progress.detail, null);
+  assert.equal((await failed(odd)).progress.detail, '状态不在文档里：rendering');
+  assert.equal(creates(fake).length, 2, 'neither was created a second time');
+  // An answer that is not JSON at all, and one without the field.
+  const { poll } = answering(() => new Response('<html>ok</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }));
+  assert.equal((await poll({ queue_id: 'video_x', model: CHILI })).note, '查询的答复不是 JSON');
+  assert.equal((await answering(() => reply(200, { id: 'video_x' })).poll({ queue_id: 'video_x', model: CHILI })).note, '状态不在文档里：没有 status 字段');
+  assert.equal((await answering(() => reply(200, { id: 'video_x', status: 'in_progress', progress: 10 })).poll({ queue_id: 'video_x', model: CHILI })).note, null);
+  await q.stop(); await fake.close();
+});
+
+test('the service stops answering while a clip is being made: asked again each round; when the wait runs out the tile says the last reason', async () => {
+  const { fake, store, q, enqueue, failed } = await setup({ cfgOpts: { DARKROOM_VIDEO_MIN_WAIT_MS: '300' }, fakeOpts: { typicalWait: [0.005, 0.01] } });
+  const job = enqueue(CHILI, 'the fog lifts [slow]');
+  await waitFor(() => store.getJob(job.id).remote_id);
+  await fake.close();
+  const late = await failed(job);
+  assert.equal(late.error_code, 'timeout');
+  assert.ok(late.remote_id, 'the id is kept');
+  assert.equal(late.progress.detail, '查询时没有连上');
+  await q.stop();
+});
+
+test('a hiccup while asking is asked again, and the reason is only about the last round: once the answers are ordinary again, it is not what the tile says', async () => {
+  const { fake, store, q, enqueue, failed, done } = await setup({ cfgOpts: { DARKROOM_VIDEO_MIN_WAIT_MS: '200' }, fakeOpts: { typicalWait: [0.005, 0.01] } });
+  const fin = await done(enqueue(CHILI, 'the tide goes out [poll-500x2]'));
+  assert.equal(fake.state.videos.get(fin.remote_id).hiccups >= 2, true, 'two answers were errors');
+  assert.ok(store.getAsset(fin.asset_id), 'and the clip was collected all the same');
+  const late = await failed(enqueue(CHILI, 'the tide goes out [poll-500x2] [slow]'));
+  assert.equal(late.error_code, 'timeout');
+  assert.equal(fake.state.videos.get(late.remote_id).hiccups >= 2, true);
+  assert.equal(late.progress.detail, null, 'the last answers were plain "in progress"');
+  assert.equal(creates(fake).length, 2, 'neither was created twice');
+  await q.stop(); await fake.close();
+});
+
+test('an MP4 that breaks off part-way: nothing half-saved is kept, the tile says so, and 「再查一次」 fetches it again without creating another', async () => {
+  const { fake, store, cfg, q, enqueue, failed, done } = await setup();
+  const partFiles = () => fs.readdirSync(cfg.mediaDir, { recursive: true }).filter((f) => String(f).endsWith('.part'));
+  const broken = await failed(enqueue(CHILI, 'the river bends [cut]'));
+  assert.equal(broken.error_code, 'download_failed');
+  assert.match(broken.progress.detail, /^[\w.-]+$/, 'how it broke, in one word');
+  assert.ok(broken.remote_id, 'the id is kept: the clip is still there');
+  assert.equal(broken.asset_id ?? null, null);
+  assert.equal(store.listAssets({ kind: 'video', limit: 10 }).length, 0, 'half a clip is not a clip');
+  assert.deepEqual(partFiles(), [], 'and no half-written file is left behind');
+  assert.equal(store.monthSpend(0), 0.17, 'it was completed and charged: counted');
+  assert.ok(q.retry(broken.id).job);
+  const fin = await done(broken);
+  assert.equal(fin.remote_id, broken.remote_id);
+  const asset = store.getAsset(fin.asset_id);
+  assert.equal(fs.readFileSync(asset.file).subarray(4, 8).toString('latin1'), 'ftyp');
+  assert.equal(fs.statSync(asset.file).size, fakeMp4().length, 'the whole clip this time');
+  assert.deepEqual(partFiles(), []);
+  assert.equal(creates(fake).length, 1, 'never created twice');
+  assert.equal(store.monthSpend(0), 0.17, 'and paid for once');
+  await q.stop(); await fake.close();
+});
+
+test('an MP4 that runs out of time part-way: the same, and how it ended is a word, not a number', async () => {
+  // The clip arrives, but its body stops the way a fetch that ran out of time does.
+  const stalls = () => new ReadableStream({
+    start(c) { c.enqueue(new Uint8Array(2048)); },
+    pull(c) { c.error(new DOMException('The operation was aborted due to timeout', 'TimeoutError')); },
+  });
+  const cutShort = (p) => ({ ...p, poll: async (x) => { const r = await p.poll(x); if (r.state !== 'video') return r; await r.body.cancel(); return { ...r, body: stalls() }; } });
+  const { fake, store, cfg, q, enqueue, failed } = await setup({ wrap: cutShort });
+  const broken = await failed(enqueue(CHILI, 'the river bends'));
+  assert.equal(broken.error_code, 'download_failed');
+  assert.equal(broken.progress.detail, 'TimeoutError');
+  assert.ok(broken.remote_id);
+  assert.deepEqual(fs.readdirSync(cfg.mediaDir, { recursive: true }).filter((f) => String(f).endsWith('.part')), []);
+  assert.equal(store.listAssets({ kind: 'video', limit: 10 }).length, 0);
   await q.stop(); await fake.close();
 });
 
@@ -405,10 +548,11 @@ test('the MP4 is taken for what it is, not for its label: octet-stream or no typ
     assert.equal(asset.width, 464, marker);
     assert.equal(fs.readFileSync(asset.file).subarray(4, 8).toString('latin1'), 'ftyp', `${marker}: the whole file, from its first byte`);
   }
-  for (const marker of ['[html]', '[not-mp4]']) {
+  for (const [marker, type] of [['[html]', 'text/html'], ['[not-mp4]', 'application/octet-stream']]) {
     const j = await failed(enqueue(CHILI, `snow falls ${marker}`));
     assert.equal(j.error_code, 'timeout', `${marker}: asked again each round, never saved`);
     assert.ok(j.remote_id, 'and the id is kept for 「再查一次」');
+    assert.equal(j.progress.detail, `成片已完成，但下载到的不是视频（${type}）`, 'the wait ran out on something other than "still being made", and says what');
   }
   assert.equal(store.listAssets({ kind: 'video', limit: 10 }).length, 2);
   await q.stop(); await fake.close();

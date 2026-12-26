@@ -22,6 +22,9 @@
 //   [no-id] → created, and a 200 that names no id   [422-validation] → the framework's own 422 {"detail": [...]}
 //   [octet] [no-type] → the MP4 as application/octet-stream, or with no Content-Type at all
 //   [html] → a 200 HTML page where the MP4 should be [not-mp4] → octet-stream that is not an MP4
+//   [odd-state] → the clip stays in a state the reference does not name ("rendering")
+//   [cut] → the MP4 breaks off half-way the first time it is fetched, and comes whole after that
+//   [poll-500x2] → asking about the clip answers 500 twice, then as usual
 // A clip belongs to the key that created it: with the other key it is a 404, as on the real one.
 import http from 'node:http';
 import fs from 'node:fs';
@@ -98,6 +101,7 @@ export async function startFakeOpenUncensored({ port = 0, mp4File, processingPol
     v.polls++;
     const p = v.body.prompt;
     if (p.includes('[slow]')) { v.status = 'in_progress'; v.progress = Math.min(90, v.polls * 5); return; }
+    if (p.includes('[odd-state]')) { v.status = 'rendering'; v.progress = 40; return; }
     if (v.polls <= processingPolls) { v.status = v.polls === 1 ? 'queued' : 'in_progress'; v.progress = v.polls === 1 ? 0 : Math.min(95, Math.round((v.polls / (processingPolls + 1)) * 100)); return; }
     if (p.includes('[fail-policy]')) { v.status = 'failed'; v.error = { code: 'content_policy_violation', message: 'The provider refused this input under its content policy.' }; return; }
     if (p.includes('[fail]') || v.failOnce) { v.status = 'failed'; v.error = { code: 'generation_failed', message: 'The provider could not finish the clip.' }; return; }
@@ -189,6 +193,8 @@ export async function startFakeOpenUncensored({ port = 0, mp4File, processingPol
       if (!needKey()) return;
       const v = state.videos.get(decodeURIComponent(one[1]));
       if (!v || v.owner !== auth || v.body.prompt.includes('[lost]')) return fail(404, 'video_not_found', 'No video with that id on this account.');
+      const hiccup = /\[poll-500x(\d)\]/.exec(v.body.prompt);
+      if (!one[2] && hiccup && (v.hiccups = (v.hiccups || 0) + 1) <= Number(hiccup[1])) return fail(500, 'internal_error', 'A router bug. Check the router logs.');
       if (!one[2]) { advance(v); return json(200, view(v)); }
       if (v.status !== 'completed') return fail(409, 'video_not_ready', 'The clip has not completed yet.');
       if (v.body.prompt.includes('[gone]')) return fail(410, 'video_expired', 'The clip was deleted after 7 days.');
@@ -200,6 +206,10 @@ export async function startFakeOpenUncensored({ port = 0, mp4File, processingPol
       if (pr.includes('[html]')) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<html><body>Just a moment...</body></html>'); }
       if (pr.includes('[not-mp4]')) { res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); return res.end(Buffer.from('this is not a video file at all')); }
       if (pr.includes('[no-type]')) { res.writeHead(200, { 'Content-Length': mp4.length }); return res.end(mp4); }
+      if (pr.includes('[cut]') && v.contentReads === 1) {
+        res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': mp4.length });
+        return res.write(mp4.subarray(0, mp4.length >> 1), () => req.socket.destroy());
+      }
       res.writeHead(200, { 'Content-Type': pr.includes('[octet]') ? 'application/octet-stream' : 'video/mp4', 'Content-Length': mp4.length });
       return res.end(mp4);
     }

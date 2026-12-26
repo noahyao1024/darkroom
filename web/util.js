@@ -156,7 +156,12 @@ export function jobError(job) {
     network: `连不上 ${name}。`,
     upstream: `${name} 出错了。`,
     bad_request: `${name} 不接受这次请求。`,
-    submit_unknown: `提交没有得到答复（服务重启了，或者连接断了），不确定 ${name} 有没有收到。`,
+    // With a detail, the line under this one says what came instead of a clear answer: an unclear one,
+    // none in time, or a broken connection. Without (this app restarted mid-create, or Venice), nothing is known.
+    submit_unknown: pid !== 'venice' && job.progress?.detail ? `提交后没有得到明确的答复，不确定 ${name} 有没有收下这段视频。`
+      : `提交没有得到答复（服务重启了，或者连接断了），不确定 ${name} 有没有收到。`,
+    // Either service still has it: Venice's copy is only deleted once the file is on disk here.
+    download_failed: `成片没能完整存下来。它还在 ${name} 上，不会再收费：点「再查一次」重新下载。`,
     provider_unavailable: '这段视频交给了另一个视频服务，这个版本不认识它。',
     frame_missing: '首帧图片已经删除了。',
     model_unavailable: '这个模型现在不可用。',
