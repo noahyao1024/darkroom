@@ -24,7 +24,10 @@ function raw(port, { method = 'GET', path: p = '/api/state', headers = {}, body 
   return new Promise((resolve, reject) => {
     const data = body !== undefined ? JSON.stringify(body) : undefined;
     const length = data !== undefined ? { 'Content-Length': Buffer.byteLength(data) } : {};
-    const req = http.request({ host: '127.0.0.1', port, method, path: p, headers: { Host: `127.0.0.1:${port}`, ...length, ...headers } }, (res) => {
+    // A connection of its own for every request. This file also runs the CLI with execFileSync, which stops this
+    // process, server included, for as long as the CLI takes; on a busy machine that is longer than the server
+    // keeps an idle connection, and the next request on a kept one was answered with a reset.
+    const req = http.request({ host: '127.0.0.1', port, method, path: p, agent: false, headers: { Host: `127.0.0.1:${port}`, ...length, ...headers } }, (res) => {
       let data = '';
       res.on('data', (c) => { data += c; });
       res.on('end', () => { let json = null; try { json = JSON.parse(data); } catch { /* */ } resolve({ status: res.statusCode, headers: res.headers, json, text: data }); });
