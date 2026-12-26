@@ -13,6 +13,6 @@
   },
   "scripts": {
     "start": "node server/server.mjs",
-    "test": "node --test"
+    "test": "node --test --test-force-exit"
   }
 }
