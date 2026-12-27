@@ -1,7 +1,7 @@
 // 视频 (design §3.4, §5.4): first frame from the library only, motion prompt, the provider's model, live quote.
 import { $, h, raw, put, api, ICON, ring, clock, spoken, money, secs, jobError, autoGrow, download } from './util.js';
 import { S, on, active, recent, videoElapsed, keySet, spend, accessMode } from './store.js';
-import { provider, providerName, keySteps, keyTestText, topupUrl, topupNote } from './provider.js';
+import { provider, providerName, keySteps, keyTestText, resendNote, topupUrl, topupNote } from './provider.js';
 import { toast, openMenu, confirmBox } from './ui.js';
 import { go } from './nav.js';
 import { createFeed } from './feed.js';
@@ -333,6 +333,7 @@ function runTile(j) {
   if (j.status === 'queued') {
     return h`<div class="tile run" data-job="${j.id}" style="aspect-ratio:${tileAr(j)}"><b style="font-weight:500;color:var(--text-2)">${j.paid ? '再查一次' : '排队中'}</b>${j.paid ? '马上开始' : '前面还有两段在生成'}${j.paid ? '' : h`<button data-cancel="${j.id}">取消</button>`}</div>`;
   }
+  if (!j.paid && p.phase === 'checking') return h`<div class="tile run" data-job="${j.id}" style="aspect-ratio:${tileAr(j)}">${raw(ring(0.2, true, true))}<b>核对中…</b>看 ${providerName(j.params?.provider)} 有没有收下</div>`;
   if (!j.paid) return h`<div class="tile run" data-job="${j.id}" style="aspect-ratio:${tileAr(j)}">${raw(ring(0.2, true, true))}<b>${p.retry_in_ms ? '模型忙，稍后重试提交' : '提交中…'}</b>${money(j.quote_usd)}</div>`;
   const el = videoElapsed(j);
   const avg = p.average_ms;
@@ -358,7 +359,7 @@ function failTile(j) {
   const topupHint = code === 'insufficient_balance' ? topupNote(j.params?.provider) : '';
   return h`<div class="tile fail" data-job="${j.id}" style="aspect-ratio:${tileAr(j)}"><b>没有做成</b><span>${jobError(j)}</span>
     ${detail ? h`<span class="said" title="${detail}">${String(detail).slice(0, 200)}</span>` : ''}
-    ${code === 'submit_unknown' ? h`<span class="note">重试会重新提交，可能重复收费。</span>` : ''}
+    ${code === 'submit_unknown' ? h`<span class="note">${resendNote(j.params?.provider)}</span>` : ''}
     ${topupHint ? h`<span class="note">${topupHint}</span>` : ''}
     ${sugg ? h`<span class="note">${providerName(j.params?.provider)} 建议的写法：</span><span class="sugg">${sugg}</span><button data-use-sugg="${j.id}">填进动作描述</button>` : ''}
     <div class="acts">${acts}</div></div>`;

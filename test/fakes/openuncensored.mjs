@@ -13,6 +13,8 @@
 //   [401] [402] [502] → that status at create       [rejected] → 422 upstream_rejected_request
 //   [rejected-400] → 400 upstream_rejected_request  [429x2] → rate limited twice, then accepted
 //   [503x1] → billing_unavailable once              [drop] → the connection dies with no answer
+//   [dropx1] → the same, once; then accepted        [drop-taken] → the same, but the clip is created
+//   [late] → [drop-taken], and it is on the list of clips only from the third look on
 //   [fail] → accepted, then status failed           [fail-policy] → failed, by the content policy
 //   [fail-once] → the first clip with this prompt fails, the next one completes
 //   [slow] → never finishes                         [lost] → GET /videos/{id} answers 404
@@ -26,7 +28,8 @@
 //   [cut] → the MP4 breaks off half-way the first time it is fetched, and comes whole after that
 //   [poll-500x2] → asking about the clip answers 500 twice, then as usual
 //   [short] [empty] → the first time, a complete answer that carries only half the MP4, or none of it
-// A clip belongs to the key that created it: with the other key it is a 404, as on the real one.
+// A clip belongs to the key that created it: with the other key it is a 404, as on the real one, and
+// GET /videos?limit= lists only that key's, newest first. `state.list` replaces that answer: () => [status, body], or null for the usual one.
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -80,11 +83,11 @@ const ERROR_TYPES = { 400: 'invalid_request_error', 401: 'authentication_error',
  * retryAfter (seconds sent with 429/503; none by default), redirectContent (the MP4 comes by a 302
  * to the signed link on another origin, as a storage redirect would), typicalWait ([min, max]
  * seconds, in place of every model's `typical_wait_s`), retentionS (how long a finished clip is kept;
- * 7 days as on the real one).
+ * 7 days as on the real one), createDelay (ms between making a clip and answering the create).
  */
-export async function startFakeOpenUncensored({ port = 0, mp4File, processingPolls = 2, credit = 5, retryAfter = null, redirectContent = false, typicalWait = null, retentionS = 7 * DAY_S } = {}) {
+export async function startFakeOpenUncensored({ port = 0, mp4File, processingPolls = 2, credit = 5, retryAfter = null, redirectContent = false, typicalWait = null, retentionS = 7 * DAY_S, createDelay = 0 } = {}) {
   const mp4 = mp4File ? fs.readFileSync(mp4File) : fakeMp4();
-  const state = { videos: new Map(), requests: [], counters: {}, downloads: [], spent: 0 };
+  const state = { videos: new Map(), requests: [], counters: {}, downloads: [], spent: 0, list: null };
   let dlPort = 0;
 
   const view = (v) => ({
@@ -120,7 +123,7 @@ export async function startFakeOpenUncensored({ port = 0, mp4File, processingPol
     try { body = raw ? JSON.parse(raw) : {}; } catch { body = null; }
     const url = new URL(req.url, 'http://x');
     const auth = req.headers.authorization || '';
-    state.requests.push({ method: req.method, path: url.pathname, body, auth, type: req.headers['content-type'] || '', at: Date.now() });
+    state.requests.push({ method: req.method, path: url.pathname, search: url.search, body, auth, type: req.headers['content-type'] || '', at: Date.now() });
     const json = (status, obj, headers = {}) => { res.writeHead(status, { 'Content-Type': 'application/json', ...headers }); res.end(JSON.stringify(obj)); };
     const fail = (status, code, message, headers = {}) => json(status, { error: { message, type: ERROR_TYPES[status] || 'api_error', param: null, code, request_id: `req_${randomBytes(6).toString('hex')}` } }, headers);
     const needKey = () => {
@@ -136,6 +139,14 @@ export async function startFakeOpenUncensored({ port = 0, mp4File, processingPol
     if (req.method === 'GET' && url.pathname === '/credits') {
       if (!needKey()) return;
       return json(200, { object: 'credits', data: { remaining_usd: remaining(), balance_usd: Math.round((credit - state.spent) * 100) / 100, pending_usage_usd: Math.round(pending() * 100) / 100, currency: 'usd', top_up_url: 'https://openuncensored.com/credits' } });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/videos') {
+      if (!needKey()) return;
+      const other = state.list?.();
+      if (other) return json(...other);
+      const mine = [...state.videos.values()].filter((v) => v.owner === auth && !(v.hiddenLooks-- > 0)).reverse();
+      return json(200, { object: 'list', data: mine.slice(0, Number(url.searchParams.get('limit') ?? 20)).map(view) });
     }
 
     if (req.method === 'POST' && url.pathname === '/videos') {
@@ -161,6 +172,7 @@ export async function startFakeOpenUncensored({ port = 0, mp4File, processingPol
       const price = ouPrice(m.id, secs, m.resolutions.length ? resolution : null);
 
       if (p.includes('[drop]')) return req.socket.destroy();
+      if (p.includes('[dropx1]') && (state.counters[p] = (state.counters[p] || 0) + 1) === 1) return req.socket.destroy();
       if (p.includes('[401]')) return fail(401, 'invalid_api_key', 'Invalid or missing API key.', { 'WWW-Authenticate': 'Bearer' });
       if (p.includes('[402]') || remaining() < price) return fail(402, 'insufficient_credit', 'Not enough credit for the clip.');
       if (p.includes('[502]')) return fail(502, 'upstream_error', 'The video provider would not queue the job. Nothing was charged.');
@@ -177,12 +189,14 @@ export async function startFakeOpenUncensored({ port = 0, mp4File, processingPol
       if (p.includes('[422-validation]')) return json(422, { detail: [{ type: 'int_parsing', loc: ['body', 'seconds'], msg: 'Input should be a valid integer', input: 'five' }] });
       const v = {
         id: `video_${randomBytes(12).toString('hex')}`, sig: randomBytes(8).toString('hex'), owner: auth, body, model: m.id, seconds: secs, price, audio: m.audio,
-        status: 'queued', progress: 0, polls: 0, contentReads: 0, error: null,
+        status: 'queued', progress: 0, polls: 0, contentReads: 0, error: null, hiddenLooks: p.includes('[late]') ? 2 : 0,
         created_at: Math.floor(Date.now() / 1000), completed_at: null, expires_at: null,
       };
       if (p.includes('[fail-once]')) { state.counters[p] = (state.counters[p] || 0) + 1; v.failOnce = state.counters[p] === 1; }
       state.videos.set(v.id, v);
+      if (createDelay) await new Promise((r) => setTimeout(r, createDelay));
       // Created all the same, whatever the answer says.
+      if (p.includes('[drop-taken]') || p.includes('[late]')) return req.socket.destroy();
       if (p.includes('[504]')) { res.writeHead(504, { 'Content-Type': 'text/html' }); return res.end('<html><body><h1>504 Gateway Time-out</h1></body></html>'); }
       if (p.includes('[500]')) return fail(500, 'internal_error', 'A router bug. Check the router logs.');
       if (p.includes('[no-id]')) return json(200, { object: 'video', status: 'queued', progress: 0 });
