@@ -265,6 +265,8 @@ export class Store {
     if (sets.length) this.db.prepare(`UPDATE jobs SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
     return this.getJob(id);
   }
+  /** Is this clip already some job's? */
+  hasRemote(remoteId) { return !!this.q('SELECT 1 AS x FROM jobs WHERE remote_id = ? LIMIT 1').get(remoteId); }
   jobsByStatus(lane, statuses) {
     const marks = statuses.map(() => '?').join(',');
     return this.db.prepare(`SELECT * FROM jobs WHERE lane = ? AND status IN (${marks}) ORDER BY created_at, id`).all(lane, ...statuses).map(jobOut);

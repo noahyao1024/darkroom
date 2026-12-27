@@ -18,6 +18,15 @@ export const durationSeconds = (d) => Number(String(d).replace(/s$/, '')) || nul
 // A provider that says when to come back is believed, up to this long.
 const RETRY_AFTER_CAP_MS = 60_000;
 const DAY = 24 * 3600_000;
+// The answer is no answer: ask again next round.
+const PASSING = ['overloaded', 'network', 'upstream'];
+
+// Looking for a create that got no clear answer in the service's own list (design §5.4): this many looks,
+// one poll apart, for a clip made around the time it was sent. Their clock may be a little off from this
+// one, and a request that was cut off here may be finished over there some minutes later.
+const LOOKS = 5;
+const BEFORE_MS = 60_000;
+const AFTER_MS = 5 * 60_000;
 
 /**
  * deps: { store, provider, cfg, onAsset(asset), providerOf?, activeId? }
@@ -35,6 +44,68 @@ export function videoHandler({ store, provider: only, providerOf, activeId, cfg,
     return provider;
   };
 
+  // To a service that can list what it made, creates go out one at a time: a clip on that list that no job
+  // here has can then only belong to the create that got no clear answer.
+  let last = Promise.resolve();
+  const inTurn = (ctx, fn) => {
+    const mine = last.then(() => { ctx.signal.throwIfAborted(); return fn(); });
+    last = mine.catch(() => {});
+    return mine;
+  };
+
+  // Money is spent from here on. Recording the queue_id comes before anything else.
+  // `refunded` starts over: this may be a new submission after a clip that failed for free.
+  function taken(ctx, { queue_id, download_url, at = now() }, average_ms) {
+    ctx.update({
+      remote_id: queue_id, refunded: 0,
+      progress: { ...ctx.job.progress, phase: 'processing', download_url, submitted_at: at, poll_started: now(), ...(average_ms ? { average_ms } : {}) },
+    });
+    log('video_submitted', { job: ctx.job.id });
+  }
+
+  /**
+   * Look for the clip of a create that was sent at `at`. → { queue_id } when it is there; {} when the list
+   * was read and it is not; { why } when that cannot be told. `fresh`: it was sent just now and may still
+   * turn up, so "not there" is only believed at the last look.
+   */
+  async function look(ctx, provider, at, { fresh = false } = {}) {
+    const p = ctx.job.params;
+    const from = at - BEFORE_MS;
+    let why = null;
+    for (let i = 0; i < LOOKS; i++) {
+      if (i) await sleep(cfg.venicePollMs, ctx.signal);
+      let list;
+      try {
+        list = await provider.recent();
+      } catch (e) {
+        why = e.detail || { no_key: '没有 key，查不了它的列表', key_invalid: '它不接受现在的 key，查不了它的列表' }[e.code] || '没能查到它的列表';
+        if (PASSING.includes(e.code)) continue;
+        break;
+      }
+      // One that ended as failed cost nothing and has nothing to collect; it may be an earlier try of this very job.
+      const fits = list.videos.filter((v) => !v.failed && v.model === p.model && v.seconds === durationSeconds(p.duration)
+        && v.created_at >= from && v.created_at <= at + AFTER_MS && !store.hasRemote(v.queue_id));
+      if (fits.length === 1) {
+        log('video_found', { job: ctx.job.id });
+        return { queue_id: fits[0].queue_id };
+      }
+      why = fits.length ? `它的列表里有 ${fits.length} 段都对得上，分不清是哪一段`
+        : list.oldest !== null && list.oldest >= from ? '它的列表看不到那么早' : null;
+      if (why || !fresh) break;
+    }
+    return why ? { why } : {};
+  }
+
+  /** 「重试」 on a create that got no clear answer: if it was taken after all, that clip is this job's. */
+  async function find(ctx, provider, at) {
+    ctx.progress({ phase: 'checking', at });
+    await inTurn(ctx, async () => {
+      const { queue_id, why } = await look(ctx, provider, at);
+      if (why) throw new JobError('submit_unknown', { progress: { ...ctx.job.progress, phase: 'failed', detail: `${why}；这次没有重新提交` } });
+      if (queue_id) taken(ctx, { queue_id, at }, ctx.job.params.model_snapshot?.typical_wait_ms);
+    });
+  }
+
   async function submit(ctx, provider) {
     const p = ctx.job.params;
     const { models } = await provider.listModels().catch(() => ({ models: [] }));
@@ -46,18 +117,26 @@ export function videoHandler({ store, provider: only, providerOf, activeId, cfg,
       if (!frame || !fs.existsSync(frame.file)) throw new JobError('frame_missing');
       image_url = await jpegDataUrl(frame.file, path.join(cfg.dataDir, 'tmp'));
     }
-    ctx.progress({ phase: 'submitting', at: now() });
+    const create = async () => {
+      const at = now();
+      ctx.progress({ phase: 'submitting', at });
+      let r;
+      try {
+        r = await provider.submit(model, { prompt: p.prompt, duration: p.duration, resolution: p.resolution, image_url, audio: p.audio, aspect_ratio: p.aspect_ratio });
+      } catch (e) {
+        if (e.code !== 'submit_unknown' || !provider.recent) throw e;
+        // It may have been taken all the same: then it is collected like any other, not made twice.
+        ctx.progress({ phase: 'checking' });
+        const { queue_id, why } = await look(ctx, provider, at, { fresh: true });
+        if (!queue_id) { e.detail = `${e.detail}；${why || '它的列表里没有这段'}`; throw e; }
+        r = { queue_id, at };
+      }
+      taken(ctx, r, model.typical_wait_ms);
+    };
     const backoff = cfg.veniceBackoffMs;
     for (let attempt = 0; ; attempt++) {
       try {
-        const r = await provider.submit(model, { prompt: p.prompt, duration: p.duration, resolution: p.resolution, image_url, audio: p.audio, aspect_ratio: p.aspect_ratio });
-        // Money is spent from here on. Recording the queue_id comes before anything else.
-        // `refunded` starts over: this may be a new submission after a clip that failed for free.
-        ctx.update({
-          remote_id: r.queue_id, refunded: 0,
-          progress: { ...ctx.job.progress, phase: 'processing', download_url: r.download_url, submitted_at: now(), poll_started: now(), ...(model.typical_wait_ms ? { average_ms: model.typical_wait_ms } : {}) },
-        });
-        log('video_submitted', { job: ctx.job.id });
+        await (provider.recent ? inTurn(ctx, create) : create());
         return;
       } catch (e) {
         if (e.code === 'overloaded' && attempt < backoff.length) {
@@ -128,6 +207,8 @@ export function videoHandler({ store, provider: only, providerOf, activeId, cfg,
   return {
     async run(ctx) {
       const provider = providerFor(ctx.job);
+      const { unsure_at } = ctx.job.progress;
+      if (!ctx.job.remote_id && unsure_at && provider.recent) await find(ctx, provider, unsure_at);
       if (!ctx.job.remote_id) {
         // Collecting goes where the clip is; creating only goes to the active provider. A job that was
         // still waiting (or is retried) after the provider changed is not sent to the old one, and not
@@ -150,7 +231,7 @@ export function videoHandler({ store, provider: only, providerOf, activeId, cfg,
         try {
           r = await provider.poll({ queue_id, model });
         } catch (e) {
-          if (['overloaded', 'network', 'upstream'].includes(e.code)) { r = null; note = e.detail || note; } // try again next round
+          if (PASSING.includes(e.code)) { r = null; note = e.detail || note; } // try again next round
           else if (e.code === 'content_rejected') {
             throw toJobError(e, { refunded: e.refunded ? 1 : 0, progress: { ...ctx.job.progress, phase: 'failed', suggested_prompt: e.suggested_prompt || null, detail: e.detail || null } });
           } else if (e.code === 'generation_failed') {

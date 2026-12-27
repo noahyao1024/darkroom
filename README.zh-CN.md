@@ -99,7 +99,7 @@ OpenUncensored 充值时默认会给一个**新** key，要在它的充值页勾
 
 **回滚**到 Venice：去掉 `DARKROOM_VIDEO_PROVIDER`（或设成 `venice`）再重启。如果连代码也要退回到不支持 OpenUncensored 的版本，先等它的视频都做完：旧代码会拿这些任务去问 Venice，取不回来。
 
-OpenUncensored 适配器验证到哪一步：模型目录和错误格式对着真服务核对过；提交、查询、下载需要付费额度，只对着 `test/fakes/` 里的假服务跑过。
+OpenUncensored 适配器验证到哪一步：模型目录和错误格式对着真服务核对过；提交、查询、列表、下载需要付费额度，只对着 `test/fakes/` 里的假服务跑过。
 
 ## 公网部署（公网模式、远程模型、worker）
 

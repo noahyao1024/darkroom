@@ -21,6 +21,8 @@ const WAN = 'wan-2.2-enhanced-image-to-video';
 const OVI = 'ovi-image-to-video';
 const DAY = 24 * 3600_000;
 const creates = (fake) => fake.state.requests.filter((r) => r.method === 'POST' && r.path === '/videos');
+/** Reads of the list of clips. */
+const looks = (fake) => fake.state.requests.filter((r) => r.method === 'GET' && r.path === '/videos');
 const FRAME = `data:image/jpeg;base64,${Buffer.from('not really a jpeg').toString('base64')}`;
 /** An adapter whose every request gets the answer `answer(url)` makes: for replies no fake has a marker for. */
 const answering = (answer) => createOpenUncensored({ baseUrl: 'http://127.0.0.1:9', getKey: () => GOOD_OU_KEY, fetch: async (url) => answer(String(url)) });
@@ -421,28 +423,155 @@ test('404 on a clip is not the end of it: another key cannot see it, the key tha
   await assert.rejects(answering(page).submit({ id: CHILI, resolutions: ['768p'] }, { prompt: 'the tide comes in', duration: '5s', resolution: '768p', image_url: FRAME }), (e) => e.code === 'bad_request');
 });
 
-test('a create that may have been taken is never sent again by itself: no answer, a gateway\'s page, their own 500, a 200 without an id', async () => {
-  const { fake, store, q, enqueue, failed } = await setup();
+test('a create without a clear answer: the clip is found on their list and collected like any other, made once and paid for once', async () => {
+  const { fake, store, q, enqueue, done } = await setup();
+  await done(enqueue(CHILI, 'the lamp sways'));
+  assert.equal(looks(fake).length, 0, 'a clear answer needs no looking');
+  // A gateway's page, their own 500, a 200 without an id, no answer at all; and one that turns up only after a while.
+  const taken = ['[504]', '[500]', '[no-id]', '[drop-taken]', '[late]'];
+  for (const marker of taken) {
+    const before = creates(fake).length;
+    const j = await done(enqueue(CHILI, `the lamp sways ${marker}`));
+    assert.equal(creates(fake).length, before + 1, `${marker}: sent once`);
+    assert.equal(fake.state.videos.get(j.remote_id).body.prompt, j.params.prompt, `${marker}: its own clip`);
+    assert.ok(store.getAsset(j.asset_id), marker);
+    assert.equal(j.progress.average_ms, 70000, marker);
+    assert.ok(j.progress.submitted_at <= creates(fake).at(-1).at, `${marker}: timed from when it was sent, not from when it was found`);
+  }
+  assert.equal(looks(fake).length, 4 + 3, 'one look each, three for the late one');
+  assert.ok(looks(fake).every((r) => r.search === '?limit=20' && r.auth === `Bearer ${GOOD_OU_KEY}`));
+  assert.equal(store.monthSpend(0), 1.02, 'six clips, each counted once');
+  assert.equal(fake.state.videos.size, 6);
+  await q.stop(); await fake.close();
+});
+
+test('a create that is not on their list is left open and never sent again by itself; 「重试」 looks once more, then sends it', async () => {
+  const { fake, store, q, enqueue, failed, done } = await setup();
+  const j = await failed(enqueue(CHILI, 'the lamp sways [dropx1]'));
+  assert.equal(j.error_code, 'submit_unknown');
+  assert.equal(j.remote_id, null);
   // What came instead of a clear answer is kept beside it: the shape of it, never what was in it.
-  const said = {
-    // The code for a connection the other side dropped is the runtime's own and differs between Node versions.
-    '[drop]': /^没有等到答复：连接中断(（[\w.-]+）)?$/,
-    '[504]': /^HTTP 504$/,
-    '[500]': /^internal_error: A router bug\. Check the router logs\.$/,
-    '[no-id]': /^答复里没有视频编号（HTTP 200，字段：object, status, progress）$/,
-  };
-  for (const marker of ['[drop]', '[504]', '[500]', '[no-id]']) {
+  // The code for a connection the other side dropped is the runtime's own and differs between Node versions.
+  assert.match(j.progress.detail, /^没有等到答复：连接中断(（[\w.-]+）)?；它的列表里没有这段$/);
+  assert.equal(looks(fake).length, 5, 'it was given time to turn up');
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(creates(fake).length, 1, 'sent once');
+  assert.equal(store.monthSpend(0), 0, 'nothing is known to have been spent');
+  assert.ok(q.retry(j.id).job);
+  const again = await done(j);
+  assert.equal(looks(fake).length, 6);
+  assert.equal(creates(fake).length, 2);
+  assert.equal(fake.state.videos.size, 1);
+  assert.ok(again.progress.submitted_at > j.progress.at, 'timed from the create that was taken');
+  await q.stop(); await fake.close();
+});
+
+test('while their list cannot be read nothing is sent on a guess, not even by 「重试」; once it can, the clip is collected', async () => {
+  const { fake, store, q, enqueue, failed, done } = await setup();
+  const said = { '[504]': 'HTTP 504', '[500]': 'internal_error: A router bug. Check the router logs.', '[no-id]': '答复里没有视频编号（HTTP 200，字段：object, status, progress）' };
+  const odd = '它的列表和文档写的不一样';
+  for (const [marker, list, why] of [
+    ['[504]', [500, { error: { code: 'internal_error', message: 'A router bug.' } }], '查列表时 HTTP 500'],
+    ['[500]', [200, { object: 'list' }], odd],
+    ['[no-id]', [200, { object: 'list', data: [{ id: 'video_x', model: CHILI, seconds: '5', status: 'queued' }] }], odd],
+    ['[504]', [401, { error: { code: 'invalid_api_key', message: 'Invalid or missing API key.' } }], '它不接受现在的 key，查不了它的列表'],
+  ]) {
+    fake.state.list = () => list;
     const before = creates(fake).length;
     const j = await failed(enqueue(CHILI, `the lamp sways ${marker}`));
     assert.equal(j.error_code, 'submit_unknown', marker);
-    assert.equal(j.remote_id, null, marker);
-    assert.match(j.progress.detail, said[marker], marker);
-    await new Promise((r) => setTimeout(r, 60));
-    assert.equal(creates(fake).length, before + 1, `${marker}: sent once`);
+    assert.equal(j.progress.detail, `${said[marker]}；${why}`);
+    for (let i = 0; i < 2; i++) {
+      assert.ok(q.retry(j.id).job);
+      const still = await failed(j);
+      assert.equal(still.error_code, 'submit_unknown', marker);
+      assert.equal(still.progress.detail, `${why}；这次没有重新提交`);
+    }
+    fake.state.list = null;
+    assert.ok(q.retry(j.id).job);
+    const found = await done(j);
+    assert.equal(fake.state.videos.get(found.remote_id).body.prompt, j.params.prompt);
+    assert.equal(creates(fake).length, before + 1, `${marker}: made once, however often it was retried`);
   }
-  assert.equal(store.monthSpend(0), 0, 'nothing is known to have been spent');
-  assert.equal(fake.state.videos.size, 3, 'for three of them the clip exists over there: a second create would be a second clip');
+  // One bad answer is not the last word: it is asked again a poll later.
+  const first = looks(fake).length + 1;
+  fake.state.list = () => (looks(fake).length <= first ? [500, {}] : null);
+  await done(enqueue(CHILI, 'the lamp glows [504]'));
+  assert.equal(looks(fake).length, first + 1);
+  assert.equal(store.monthSpend(0), 0.85);
   await q.stop(); await fake.close();
+});
+
+test('only a clip that fits is taken for the one that is looked for', async () => {
+  const { fake, provider, q, enqueue, failed, done } = await setup();
+  const own = await done(enqueue(CHILI, 'the gate opens'));
+  const { videos } = await provider.recent();
+  assert.deepEqual(videos, [{ queue_id: own.remote_id, model: CHILI, seconds: 5, created_at: fake.state.videos.get(own.remote_id).created_at * 1000, failed: false }], 'no signed link comes along');
+  const entry = (o = {}) => ({ id: 'video_other', object: 'video', model: CHILI, seconds: '5', status: 'in_progress', progress: 10, created_at: Math.floor(Date.now() / 1000), ...o });
+  const ago = (s) => ({ created_at: Math.floor(Date.now() / 1000) - s });
+  const none = '它的列表里没有这段';
+  const page = (last) => Array.from({ length: 20 }, (_, i) => entry({ id: `video_${i}`, model: WAN, ...(i === 19 ? last : {}) }));
+  for (const [what, data, why] of [
+    ['another model', () => [entry({ model: WAN })], none],
+    ['another length', () => [entry({ seconds: '6' })], none],
+    ['made well before', () => [entry(ago(600))], none],
+    ['made well after', () => [entry(ago(-600))], none],
+    ['one that failed', () => [entry({ status: 'failed' })], none],
+    ['another job\'s', () => [entry({ id: own.remote_id })], none],
+    ['a full page that reaches back far enough', () => page(ago(600)), none],
+    ['a full page that does not', () => page({}), '它的列表看不到那么早'],
+    ['two that fit', () => [entry({ id: 'video_a' }), entry({ id: 'video_b' })], '它的列表里有 2 段都对得上，分不清是哪一段'],
+  ]) {
+    fake.state.list = () => [200, { object: 'list', data: data() }];
+    const j = await failed(enqueue(CHILI, 'the lamp sways [drop]'));
+    assert.equal(j.error_code, 'submit_unknown', what);
+    assert.equal(j.remote_id, null, what);
+    assert.ok(j.progress.detail.endsWith(`；${why}`), `${what}: ${j.progress.detail}`);
+  }
+  await q.stop(); await fake.close();
+});
+
+test('two unclear creates at the same moment go out one after the other, and each finds its own clip', async () => {
+  // Slow to answer, so that the second would be on its way before the first is settled.
+  const { fake, store, q, enqueue, done } = await setup({ fakeOpts: { createDelay: 300 } });
+  const jobs = ['the first lamp sways [504]', 'the second lamp sways [504]'].map((p) => enqueue(CHILI, p));
+  for (const job of jobs) {
+    const j = await done(job);
+    assert.equal(fake.state.videos.get(j.remote_id).body.prompt, j.params.prompt);
+  }
+  const calls = fake.state.requests.filter((r) => r.path === '/videos').map((r) => r.method);
+  assert.deepEqual(calls, ['POST', 'GET', 'POST', 'GET'], 'the first is settled before the second is sent');
+  assert.equal(store.monthSpend(0), 0.34);
+  await q.stop(); await fake.close();
+});
+
+test('this app stopped in the middle of a create: 「重试」 finds the clip where it was sent, whichever provider is active by then', async () => {
+  const { fake, store, q, cfg, provider, enqueue, done, failed } = await setup();
+  const like = await done(enqueue(CHILI, 'the tide turns'));
+  const [chili] = (await provider.listModels()).models;
+  const interrupted = (queues, phase) => {
+    const job = store.createJob({ lane: 'cloud', kind: 'video', quote_usd: 0.17, params: like.params });
+    store.updateJob(job.id, { status: 'running', started_at: Date.now(), progress: { phase, at: Date.now() } });
+    queues.recover();
+    assert.equal(store.getJob(job.id).error_code, 'submit_unknown', phase);
+    return job;
+  };
+  // Venice has taken over: what is over there is still collected, but nothing new is sent there.
+  const later = new Queues({ store, handlers: { video: videoHandler({ store, cfg, providerOf: () => provider, activeId: 'venice' }) } });
+  for (const [queues, phase] of [[q, 'submitting'], [q, 'checking'], [later, 'submitting']]) {
+    const { queue_id } = await provider.submit(chili, { prompt: 'the tide turns', duration: '5s', resolution: '768p', image_url: FRAME });
+    const before = creates(fake).length;
+    const job = interrupted(queues, phase);
+    assert.ok(queues.retry(job.id).job);
+    assert.equal((await done(job)).remote_id, queue_id);
+    assert.equal(creates(fake).length, before, 'not made again');
+  }
+  const before = creates(fake).length;
+  const lost = interrupted(later, 'submitting');
+  assert.ok(later.retry(lost.id).job);
+  assert.equal((await failed(lost)).error_code, 'provider_changed');
+  assert.equal(creates(fake).length, before);
+  await q.stop(); await later.stop(); await fake.close();
 });
 
 test('a state the reference does not name is waited for; when the wait runs out, the tile says which, and an ordinary wait says nothing', async () => {

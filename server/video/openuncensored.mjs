@@ -3,6 +3,7 @@
 //   POST /videos                → Video { id, status: 'queued' }
 //   GET  /videos/{id}           → Video { status: queued | in_progress | completed | failed, progress, error, expires_at, ou }
 //   GET  /videos/{id}/content   → the MP4 (409 before it completes, 410 once it has expired)
+//   GET  /videos?limit=20       → what this key made, newest first: where a create without a clear answer is looked for
 //   GET  /credits               → what is left on the key; this is how a key is tested
 // What it does not have: a quote endpoint (the catalog carries every price), text to video, cancel,
 // and delete. A finished clip stays on their side until it expires, 7 days later.
@@ -12,6 +13,8 @@ const HOUR = 3600_000;
 const DAY = 24 * HOUR;
 export const PROMPT_LIMIT = 4000;
 const RETRY_AFTER_CAP_MS = 60_000;
+// How far back their list is read. The reference shows this number, and names neither a larger one nor a second page.
+const LIST_LIMIT = 20;
 
 export const OPENUNCENSORED = {
   id: 'openuncensored',
@@ -187,7 +190,7 @@ function errorFor(res, info, phase) {
   return new ProviderError(code, extra);
 }
 
-const STEP = { retrieve: '查询', content: '下载' };
+const STEP = { retrieve: '查询', content: '下载', list: '查列表' };
 
 // The connection never opened, so the request cannot have arrived.
 const NEVER_SENT = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL', 'UND_ERR_CONNECT_TIMEOUT']);
@@ -359,6 +362,18 @@ export function createOpenUncensored({ baseUrl, getKey, fetch: fetchImpl = globa
         price_usd: typeof price === 'number' && price >= 0 ? price : null,
         expires_at: Number.isFinite(v.expires_at) && v.expires_at > 0 ? v.expires_at * 1000 : Date.now() + OPENUNCENSORED.retention_days * DAY,
       };
+    },
+
+    /**
+     * What this key made lately. This is how a create that got no clear answer is looked for (design §5.4),
+     * so it is read strictly: an entry that does not say what it is might be the one that is looked for.
+     * `oldest` is null when the list holds everything there is.
+     */
+    async recent() {
+      const rows = (await said(await call(`/videos?limit=${LIST_LIMIT}`, { auth: true, phase: 'list' }), 'list', 60_000))?.data;
+      const videos = Array.isArray(rows) ? rows.map((v) => ({ queue_id: str(v?.id), model: str(v?.model), seconds: Number(v?.seconds), created_at: Number(v?.created_at) * 1000, failed: v?.status === 'failed' })) : [null];
+      if (!videos.every((v) => v?.queue_id && v.model && v.seconds > 0 && v.created_at > 0)) throw new ProviderError('upstream', { detail: '它的列表和文档写的不一样' });
+      return { videos, oldest: videos.length < LIST_LIMIT ? null : Math.min(...videos.map((v) => v.created_at)) };
     },
 
     // poll() hands over the MP4 itself; there is no separate link to fetch.

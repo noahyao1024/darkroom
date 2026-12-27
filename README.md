@@ -103,7 +103,7 @@ The page says this where it matters: the model tag reads 「成片留存 7 天�
 
 **Rolling back** to Venice: remove `DARKROOM_VIDEO_PROVIDER` (or set it to `venice`) and restart. If you also go back to a version of the code from before OpenUncensored support, let its running videos finish first: the older code would ask Venice about them and lose them.
 
-How far the OpenUncensored adapter has been checked: the catalog and the error format against the real service; create, status and download only against the fake in `test/fakes/` (they need paid credit).
+How far the OpenUncensored adapter has been checked: the catalog and the error format against the real service; create, status, list and download only against the fake in `test/fakes/` (they need paid credit).
 
 ## Public Deployment (public mode, remote models, worker)
 

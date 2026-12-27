@@ -10,6 +10,8 @@
 //                              | { state: 'video', body, price_usd?, expires_at? }   body: web ReadableStream of the MP4
 //                              | { state: 'completed', download_url }
 //   download(url)  → web ReadableStream
+//   recent()  → { videos: [{ queue_id, model, seconds, created_at, failed }], oldest }   only where the service can list
+//               what it made: a create without a clear answer is then looked for there instead of being left open
 //   cleanup({ queue_id, model, download_url })  → removes the remote copy; false when the service keeps one
 //   testKey(key)  → { ok: true, remaining_usd? } | { ok: false, code }
 //

@@ -50,7 +50,7 @@ export class Queues {
         // Already paid for: resume polling.
         this.store.updateJob(job.id, { status: 'queued' });
         log('job_resumed', { job: job.id, kind: job.kind, lane: 'cloud' });
-      } else if (job.progress?.phase === 'submitting') {
+      } else if (['submitting', 'checking'].includes(job.progress?.phase)) {
         // The submit request may or may not have reached the provider. Never resubmit blindly.
         this.store.updateJob(job.id, { status: 'failed', error_code: 'submit_unknown', finished_at: now() });
         log('job_failed', { job: job.id, kind: job.kind, code: 'submit_unknown' });
@@ -182,8 +182,10 @@ export class Queues {
     const fresh = this.store.updateJob(id, {
       status: 'queued', error_code: null, finished_at: null,
       started_at: job.lane === 'cloud' && job.remote_id ? job.started_at : null,
-      // A paid video keeps its queue_id and polls again with a fresh deadline.
-      progress: job.lane === 'cloud' && job.remote_id ? { ...job.progress, phase: 'processing', poll_started: null } : {},
+      // A paid video keeps its queue_id and polls again with a fresh deadline. One that may have been taken
+      // keeps when it was sent: it can be looked for before it is sent again.
+      progress: job.lane === 'cloud' && job.remote_id ? { ...job.progress, phase: 'processing', poll_started: null }
+        : job.error_code === 'submit_unknown' && job.progress?.at ? { unsure_at: job.progress.at } : {},
     });
     log('job_retry', { job: id, kind: job.kind });
     this.onJob(fresh);
